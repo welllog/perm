@@ -2,560 +2,109 @@ package perm
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"sort"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/maypok86/otter/v2"
+	"golang.org/x/sync/singleflight"
 )
 
-type Runtime struct{ c *Client }
-type evaluation struct {
-	s          *snapshot
-	subjects   []Subject
-	perSubject map[string]subjectPerms
-	allowed    bitmap
+// Runtime 提供运行时鉴权与权限下发能力，并发安全；仅能通过 Client.Runtime 或 AppClient.Runtime 获取。
+// 本地 L1 缓存按需懒初始化，仅在首次读取运行时元数据时创建。
+type Runtime struct {
+	client        *Client
+	cacheTTL      time.Duration
+	localTTL      time.Duration
+	localCapacity int
+	loadTimeout   time.Duration
+	leaseTTL      time.Duration
+
+	localCache atomic.Pointer[otter.Cache[localKey, any]]
+	localMu    sync.Mutex
+	closed     bool
+	flight     singleflight.Group
 }
 
-func (v *evaluation) has(code string) bool {
-	p, ok := v.s.permissions[code]
-	return ok && v.allowed.has(p.PermUID)
+// NewSession 创建绑定固定应用与主体集合的单请求鉴权会话。
+// 会话在单请求生命周期内复用已解析的版本号、主体展开结果与权限位图，防止漏传主体与重复查缓存。
+// 会话并发安全，但不得跨业务请求长期缓存。
+func (r *Runtime) NewSession(appCode string, subjects ...Subject) *Session {
+	return &Session{
+		runtime:  r,
+		appCode:  appCode,
+		subjects: slices.Clone(subjects),
+	}
 }
 
-func withSnapshot[T any](ctx context.Context, c *Client, app string, read func(*snapshot) (T, error)) (T, error) {
-	var zero T
-	s, e := c.snapshot(ctx, app)
-	if e != nil {
-		return zero, e
-	}
-	result, e := read(s)
-	if e != errRevisionChanged {
-		return result, e
-	}
-	// 回源发现版本变化时，直接从数据库刷新快照，避免重复使用 Pin 或延迟发布的版本。
-	s, e = c.loadSnapshot(ctx, app)
-	if e != nil {
-		return zero, e
-	}
-	result, e = read(s)
-	if e == errRevisionChanged {
-		return zero, e
-	}
-	return result, e
+// CheckPermission 判断主体集合是否拥有指定功能权限；显式 DENY 优先于所有 ALLOW。
+func (r *Runtime) CheckPermission(ctx context.Context, appCode, permCode string, subjects ...Subject) (bool, error) {
+	return r.ephemeralSession(appCode, subjects).CheckPermission(ctx, permCode)
 }
 
-func (r *Runtime) expandSubjects(ctx context.Context, s *snapshot, subjects []Subject) ([]Subject, error) {
-	if s.app.Status != Enabled {
-		return nil, nil
-	}
-	set := map[string]Subject{}
-	for _, sub := range subjects {
-		if !sub.valid() {
-			return nil, fmt.Errorf("%w: subject", ErrInvalid)
-		}
-		set[sub.String()] = sub
-		if sub.kind == "USER" {
-			roles, e := r.userRoles(ctx, s, sub.key)
-			if e != nil {
-				return nil, e
-			}
-			for _, code := range roles {
-				if s.roles[code] {
-					role := Role(code)
-					set[role.String()] = role
-				}
-			}
-		}
-	}
-	expanded := make([]Subject, 0, len(set))
-	for _, key := range sortedKeys(set) {
-		sub := set[key]
-		if sub.kind != "ROLE" || s.roles[sub.key] {
-			expanded = append(expanded, sub)
-		}
-	}
-	return expanded, nil
+// CheckPermissions 批量判断主体集合是否拥有指定的多个功能权限（单次评估与位图查询）；显式 DENY 优先于所有 ALLOW。
+// 返回映射包含所有传入的去重 permCode；应用禁用、权限不存在或无权时对应值为 false。
+func (r *Runtime) CheckPermissions(ctx context.Context, appCode string, permCodes []string, subjects ...Subject) (map[string]bool, error) {
+	return r.ephemeralSession(appCode, subjects).CheckPermissions(ctx, permCodes...)
 }
 
-func (r *Runtime) evaluateSnapshot(ctx context.Context, s *snapshot, subjects []Subject) (*evaluation, error) {
-	expanded, e := r.expandSubjects(ctx, s, subjects)
-	if e != nil {
-		return nil, e
-	}
-	v := &evaluation{s: s, subjects: expanded, perSubject: map[string]subjectPerms{}}
-	denied := map[uint64]bool{}
-	for _, sub := range expanded {
-		if s.contributors[sub.kind] == Principal {
-			continue
-		}
-		p, e := r.subjectPerms(ctx, s, sub)
-		if e != nil {
-			return nil, e
-		}
-		v.perSubject[sub.String()] = p
-		if len(p.allow) > len(v.allowed) {
-			v.allowed = append(v.allowed, make([]byte, len(p.allow)-len(v.allowed))...)
-		}
-		for i, b := range p.allow {
-			v.allowed[i] |= b
-		}
-		for _, id := range p.deny {
-			denied[id] = true
-		}
-	}
-	for uid := range denied {
-		if uid/8 < uint64(len(v.allowed)) {
-			v.allowed[uid/8] &^= 1 << (uid % 8)
-		}
-	}
-	return v, nil
+// GetPermissions 返回主体集合拥有的全部有效功能权限 code（按字典序稳定排序）。
+func (r *Runtime) GetPermissions(ctx context.Context, appCode string, subjects ...Subject) ([]string, error) {
+	return r.ephemeralSession(appCode, subjects).GetPermissions(ctx)
 }
 
-func (r *Runtime) evaluate(ctx context.Context, app string, subjects []Subject) (*evaluation, error) {
-	return withSnapshot(ctx, r.c, app, func(s *snapshot) (*evaluation, error) {
-		return r.evaluateSnapshot(ctx, s, subjects)
-	})
+// GetMenuTree 按公共菜单标记及主体拥有的有效权限推导可见菜单树，自动补齐启用祖先目录并消隐空目录；
+// Meta 作为前端元数据原样保留。
+func (r *Runtime) GetMenuTree(ctx context.Context, appCode string, subjects ...Subject) ([]*MenuNode, error) {
+	return r.ephemeralSession(appCode, subjects).GetMenuTree(ctx)
 }
 
-func withEvaluation[T any](ctx context.Context, r *Runtime, app string, subjects []Subject, read func(*evaluation) (T, error)) (T, error) {
-	return withSnapshot(ctx, r.c, app, func(s *snapshot) (T, error) {
-		v, e := r.evaluateSnapshot(ctx, s, subjects)
-		if e != nil {
-			var zero T
-			return zero, e
-		}
-		return read(v)
-	})
+// GetResources 返回主体集合有权访问的附属资源列表，支持按 ResourceType 过滤。
+func (r *Runtime) GetResources(ctx context.Context, appCode string, types []ResourceType, subjects ...Subject) ([]Resource, error) {
+	return r.ephemeralSession(appCode, subjects).GetResources(ctx, types...)
 }
 
-func (r *Runtime) cached(ctx context.Context, s *snapshot, kind, key string, load func() ([]byte, error)) ([]byte, error) {
-	if r.c.cache == nil {
-		return load()
-	}
-	k := factKey(s.app.AppCode, s.app.Revision, kind, key)
-	b, ok, e := r.c.cache.Get(ctx, k)
-	if e != nil {
-		return nil, e
-	}
-	if ok {
-		return b, nil
-	}
-	b, e = load()
-	if e != nil {
-		return nil, e
-	}
-	if e = r.c.cache.Set(ctx, k, b, r.c.ttl); e != nil {
-		return nil, e
-	}
-	return b, nil
-}
-func (r *Runtime) userRoles(ctx context.Context, s *snapshot, user string) ([]string, error) {
-	b, e := r.cached(ctx, s, "roles", user, func() ([]byte, error) {
-		rows, e := snapshotRows[UserRole](ctx, r.c.store, s, eq(s.app.AppCode, "user_id", user))
-		if e != nil {
-			return nil, e
-		}
-		codes := make([]string, 0, len(rows))
-		for _, v := range rows {
-			codes = append(codes, v.RoleCode)
-		}
-		return json.Marshal(codes)
-	})
-	if e != nil {
-		return nil, e
-	}
-	var codes []string
-	e = json.Unmarshal(b, &codes)
-	return codes, e
-}
-func (r *Runtime) subjectPerms(ctx context.Context, s *snapshot, sub Subject) (subjectPerms, error) {
-	b, e := r.cached(ctx, s, "permissions", sub.String(), func() ([]byte, error) {
-		rows, e := snapshotRows[Grant](ctx, r.c.store, s, eq(s.app.AppCode, "subject", sub.String()))
-		if e != nil {
-			return nil, e
-		}
-		p := subjectPerms{}
-		for _, g := range rows {
-			d, ok := s.permissions[g.PermissionCode]
-			if !ok {
-				continue
-			}
-			if g.Effect == Allow {
-				p.allow.set(d.PermUID)
-			} else if g.Effect == Deny {
-				p.deny = append(p.deny, d.PermUID)
-			}
-		}
-		sort.Slice(p.deny, func(i, j int) bool { return p.deny[i] < p.deny[j] })
-		return encodePerms(p), nil
-	})
-	if e != nil {
-		return subjectPerms{}, e
-	}
-	p, e := decodePerms(b, s.app.PermUIDSeq)
-	if e != nil {
-		return p, e
-	}
-	for i := range p.allow {
-		if i < len(s.active) {
-			p.allow[i] &= s.active[i]
-		} else {
-			p.allow[i] = 0
-		}
-	}
-	return p, nil
+// CheckAPI 唯一匹配最具体的路由模板，并对该路由挂载的全部有效权限执行 ANY 放行判定。
+// path 须为不含 query（?）与 fragment（#）的原始转义路径，即 r.URL.EscapedPath()；禁止传入已解码的 r.URL.Path：解码会把 %2F 变成路径分隔符（路由漂移到其它模板），含字面 % 的路径还会被二次解码报错。
+func (r *Runtime) CheckAPI(ctx context.Context, appCode, method, path string, subjects ...Subject) (bool, error) {
+	return r.ephemeralSession(appCode, subjects).CheckAPI(ctx, method, path)
 }
 
-// CheckPermission 判断功能权限；显式 DENY 优先于所有主体的 ALLOW。
-func (r *Runtime) CheckPermission(ctx context.Context, app, code string, subjects ...Subject) (bool, error) {
-	v, e := r.evaluate(ctx, app, subjects)
-	if e != nil {
-		return false, e
-	}
-	return v.has(code), nil
+// AuthorizeAPI 匹配最具体的路由模板并返回结构化裁决结果 APIDecision；
+// 后续可直接从 APIDecision 派生所命中的权限数据范围与字段权限，避免重复匹配路由或重复求值主体。
+func (r *Runtime) AuthorizeAPI(ctx context.Context, appCode, method, path string, subjects ...Subject) (*APIDecision, error) {
+	return r.NewSession(appCode, subjects...).AuthorizeAPI(ctx, method, path)
 }
 
-// GetPermissions 返回有效权限 code，结果稳定排序。
-func (r *Runtime) GetPermissions(ctx context.Context, app string, subjects ...Subject) ([]string, error) {
-	v, e := r.evaluate(ctx, app, subjects)
-	if e != nil {
-		return nil, e
-	}
-	codes := []string{}
-	for code := range v.s.permissions {
-		if v.has(code) {
-			codes = append(codes, code)
-		}
-	}
-	sort.Strings(codes)
-	return codes, nil
+// GetGlobalDataScope 获取指定启用数据规则在全局/代码直控模式下的合并范围；
+// 不经过功能权限门禁，忽略权限绑定与主体 Contributor 类型，不加载功能权限位图。
+func (r *Runtime) GetGlobalDataScope(ctx context.Context, appCode, ruleCode string, subjects ...Subject) (DataScope, error) {
+	return r.ephemeralSession(appCode, subjects).GlobalData(ruleCode).Scope(ctx)
 }
 
-// GetResources 返回有效资源；MENU 统一由 GetMenuTree 下发。
-func (r *Runtime) GetResources(ctx context.Context, app string, types []ResourceType, subjects ...Subject) ([]Resource, error) {
-	v, e := r.evaluate(ctx, app, subjects)
-	if e != nil {
-		return nil, e
-	}
-	result := []Resource{}
-	filter := map[ResourceType]bool{}
-	for _, t := range types {
-		filter[t] = true
-	}
-	for _, x := range v.s.resources {
-		if x.ResourceType != MenuResource && v.has(x.PermissionCode) && (len(filter) == 0 || filter[x.ResourceType]) {
-			x.MetaInfo = append(json.RawMessage(nil), x.MetaInfo...)
-			result = append(result, x)
-		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		a, b := result[i], result[j]
-		if a.PermissionCode != b.PermissionCode {
-			return a.PermissionCode < b.PermissionCode
-		}
-		if a.ResourceType != b.ResourceType {
-			return a.ResourceType < b.ResourceType
-		}
-		return a.ResourceKey < b.ResourceKey
-	})
-	return result, nil
+// GetGlobalDataScopes 批量获取多条指定启用数据规则在全局/代码直控模式下的合并范围（单次 SQL 批查）；
+// 不经过功能权限门禁，忽略权限绑定与主体 Contributor 类型，不加载功能权限位图。
+func (r *Runtime) GetGlobalDataScopes(ctx context.Context, appCode string, ruleCodes []string, subjects ...Subject) (map[string]DataScope, error) {
+	return r.ephemeralSession(appCode, subjects).GlobalDataScopes(ctx, ruleCodes...)
 }
 
-// CheckAPI 唯一匹配最具体路由，再对该路由的权限执行 ANY 判定。
-func (r *Runtime) CheckAPI(ctx context.Context, app, method, path string, subjects ...Subject) (bool, error) {
-	v, e := r.evaluate(ctx, app, subjects)
-	if e != nil {
-		return false, e
-	}
-	if v.s.app.Status != Enabled {
-		return false, nil
-	}
-	codes, e := v.s.routes.match(method, path)
-	if e != nil {
-		return false, e
-	}
-	for _, p := range codes {
-		if v.has(p) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-func (v *evaluation) contributors(code string) []string {
-	keys := []string{}
-	p := v.s.permissions[code]
-	for _, sub := range v.subjects {
-		if v.s.contributors[sub.kind] == Principal || v.perSubject[sub.String()].allow.has(p.PermUID) {
-			keys = append(keys, sub.String())
-		}
-	}
-	return keys
-}
-func (r *Runtime) scope(ctx context.Context, s *snapshot, rule DataRule, keys []string) (DataScope, error) {
-	d := DataScope{Rule: rule, IDs: []string{}}
-	if len(keys) == 0 {
-		return d, nil
-	}
-	f := in(s.app.AppCode, "subject", keys)
-	f.Equal["rule_code"] = rule.RuleCode
-	rows, e := snapshotRows[DataGrant](ctx, r.c.store, s, f)
-	if e != nil {
-		return d, e
-	}
-	ids := map[string]bool{}
-	for _, g := range rows {
-		if g.ScopeID == "*" {
-			d.All = true
-		} else {
-			ids[g.ScopeID] = true
-		}
-	}
-	if !d.All {
-		d.IDs = sortedKeys(ids)
-	}
-	return d, nil
+// CheckGlobalData 校验指定启用 IN 类型数据规则在全局/代码直控模式下是否包含目标 scopeID；
+// 不经过功能权限门禁，忽略权限绑定与主体 Contributor 类型，不加载功能权限位图。
+func (r *Runtime) CheckGlobalData(ctx context.Context, appCode, ruleCode, scopeID string, subjects ...Subject) (bool, error) {
+	return r.ephemeralSession(appCode, subjects).GlobalData(ruleCode).Check(ctx, scopeID)
 }
 
-// GetGlobalDataScope 仅接受未绑定任何功能权限的启用规则。
-func (r *Runtime) GetGlobalDataScope(ctx context.Context, app, rule string, subjects ...Subject) (DataScope, error) {
-	return withSnapshot(ctx, r.c, app, func(s *snapshot) (DataScope, error) {
-		if s.app.Status != Enabled {
-			return DataScope{}, nil
-		}
-		expanded, e := r.expandSubjects(ctx, s, subjects)
-		if e != nil {
-			return DataScope{}, e
-		}
-		d, ok := s.rules[rule]
-		if !ok {
-			return DataScope{}, ErrNotFound
-		}
-		if s.bound[rule] {
-			return DataScope{}, ErrRuleBound
-		}
-		keys := make([]string, 0, len(expanded))
-		for _, sub := range expanded {
-			keys = append(keys, sub.String())
-		}
-		return r.scope(ctx, s, d, keys)
-	})
-}
-func contains(d DataScope, id string) (bool, error) {
-	if d.Rule.ExpressionType == "" {
-		return false, nil
-	}
-	if d.Rule.ExpressionType != In {
-		return false, ErrCustomRule
-	}
-	if id == "" || id == "*" {
-		return false, fmt.Errorf("%w: concrete scope ID required", ErrInvalid)
-	}
-	if d.All {
-		return true, nil
-	}
-	i := sort.SearchStrings(d.IDs, id)
-	return i < len(d.IDs) && d.IDs[i] == id, nil
+// CheckGlobalDataBatch 批量校验指定启用 IN 类型数据规则在全局/代码直控模式下是否包含各目标 scopeID（单次索引点查）；
+// 不经过功能权限门禁，忽略权限绑定与主体 Contributor 类型，不加载功能权限位图。
+func (r *Runtime) CheckGlobalDataBatch(ctx context.Context, appCode, ruleCode string, scopeIDs []string, subjects ...Subject) (map[string]bool, error) {
+	return r.ephemeralSession(appCode, subjects).GlobalData(ruleCode).CheckBatch(ctx, scopeIDs)
 }
 
-// CheckGlobalDataScope 校验全局 IN 规则中的具体 ID。
-func (r *Runtime) CheckGlobalDataScope(ctx context.Context, app, rule, id string, subjects ...Subject) (bool, error) {
-	d, e := r.GetGlobalDataScope(ctx, app, rule, subjects...)
-	if e != nil {
-		return false, e
+func (r *Runtime) ephemeralSession(appCode string, subjects []Subject) *Session {
+	return &Session{
+		runtime:  r,
+		appCode:  appCode,
+		subjects: subjects,
 	}
-	return contains(d, id)
-}
-func (r *Runtime) permissionScopes(ctx context.Context, v *evaluation, code string) ([]DataScope, error) {
-	result := []DataScope{}
-	if !v.has(code) {
-		return result, nil
-	}
-	keys := v.contributors(code)
-	for _, rule := range v.s.links[code] {
-		d, ok := v.s.rules[rule]
-		if !ok {
-			continue
-		}
-		scope, e := r.scope(ctx, v.s, d, keys)
-		if e != nil {
-			return nil, e
-		}
-		result = append(result, scope)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Rule.RuleCode < result[j].Rule.RuleCode })
-	return result, nil
-}
-
-// GetPermissionDataScopes 按合格主体过滤后返回权限绑定的全部启用规则。
-func (r *Runtime) GetPermissionDataScopes(ctx context.Context, app, code string, subjects ...Subject) ([]DataScope, error) {
-	return withEvaluation(ctx, r, app, subjects, func(v *evaluation) ([]DataScope, error) {
-		return r.permissionScopes(ctx, v, code)
-	})
-}
-
-// CheckPermissionDataScope 校验某权限关联的指定 IN 规则。
-func (r *Runtime) CheckPermissionDataScope(ctx context.Context, app, code, rule, id string, subjects ...Subject) (bool, error) {
-	ds, e := r.GetPermissionDataScopes(ctx, app, code, subjects...)
-	if e != nil {
-		return false, e
-	}
-	for _, d := range ds {
-		if d.Rule.RuleCode == rule {
-			return contains(d, id)
-		}
-	}
-	return false, nil
-}
-func mergeScopes(ds []DataScope) []DataScope {
-	m := map[string]DataScope{}
-	for _, d := range ds {
-		old, ok := m[d.Rule.RuleCode]
-		if !ok {
-			m[d.Rule.RuleCode] = d
-			continue
-		}
-		old.All = old.All || d.All
-		if old.All {
-			old.IDs = []string{}
-		} else {
-			ids := map[string]bool{}
-			for _, id := range append(old.IDs, d.IDs...) {
-				ids[id] = true
-			}
-			old.IDs = sortedKeys(ids)
-		}
-		m[d.Rule.RuleCode] = old
-	}
-	result := []DataScope{}
-	for _, k := range sortedKeys(m) {
-		result = append(result, m[k])
-	}
-	return result
-}
-
-// GetAPIDataScopes 合并命中路由上实际拥有的权限所贡献的数据范围。
-func (r *Runtime) GetAPIDataScopes(ctx context.Context, app, method, path string, subjects ...Subject) ([]DataScope, error) {
-	return withEvaluation(ctx, r, app, subjects, func(v *evaluation) ([]DataScope, error) {
-		if v.s.app.Status != Enabled {
-			return []DataScope{}, nil
-		}
-		codes, e := v.s.routes.match(method, path)
-		if e != nil {
-			return nil, e
-		}
-		ds := []DataScope{}
-		for _, code := range codes {
-			d, e := r.permissionScopes(ctx, v, code)
-			if e != nil {
-				return nil, e
-			}
-			ds = append(ds, d...)
-		}
-		return mergeScopes(ds), nil
-	})
-}
-
-// CheckAPIDataScope 对命中路由的有效权限执行指定规则的 ANY 判定。
-func (r *Runtime) CheckAPIDataScope(ctx context.Context, app, method, path, rule, id string, subjects ...Subject) (bool, error) {
-	ds, e := r.GetAPIDataScopes(ctx, app, method, path, subjects...)
-	if e != nil {
-		return false, e
-	}
-	for _, d := range ds {
-		if d.Rule.RuleCode == rule {
-			return contains(d, id)
-		}
-	}
-	return false, nil
-}
-func (r *Runtime) singleIn(ctx context.Context, v *evaluation, codes []string, id string) (bool, error) {
-	// 先校验所有实际持有权限的契约，避免 ANY 短路掩盖错误配置。
-	rules := map[string]DataRule{}
-	for _, code := range codes {
-		if !v.has(code) {
-			continue
-		}
-		count := 0
-		for _, key := range v.s.links[code] {
-			if d, ok := v.s.rules[key]; ok && d.ExpressionType == In {
-				count++
-				rules[code] = d
-			}
-		}
-		if count != 1 {
-			return false, fmt.Errorf("%w: %s", ErrNotSingleInRule, code)
-		}
-	}
-	for code, rule := range rules {
-		d, e := r.scope(ctx, v.s, rule, v.contributors(code))
-		if e != nil {
-			return false, e
-		}
-		ok, e := contains(d, id)
-		if e != nil || ok {
-			return ok, e
-		}
-	}
-	return false, nil
-}
-
-// CheckPermissionSingleInData 要求实际持有的目标权限恰有一条启用 IN 规则。
-func (r *Runtime) CheckPermissionSingleInData(ctx context.Context, app, code, id string, subjects ...Subject) (bool, error) {
-	return withEvaluation(ctx, r, app, subjects, func(v *evaluation) (bool, error) {
-		return r.singleIn(ctx, v, []string{code}, id)
-	})
-}
-
-// CheckAPISingleInData 校验命中权限的 SingleIn 契约，再执行 ANY。
-func (r *Runtime) CheckAPISingleInData(ctx context.Context, app, method, path, id string, subjects ...Subject) (bool, error) {
-	return withEvaluation(ctx, r, app, subjects, func(v *evaluation) (bool, error) {
-		if v.s.app.Status != Enabled {
-			return false, nil
-		}
-		codes, e := v.s.routes.match(method, path)
-		if e != nil {
-			return false, e
-		}
-		return r.singleIn(ctx, v, codes, id)
-	})
-}
-
-// GetFieldAccess 合并字段策略：DENY 优先，其余 WRITE > READ > MASK。
-func (r *Runtime) GetFieldAccess(ctx context.Context, app, code string, subjects ...Subject) (FieldAccess, error) {
-	return withEvaluation(ctx, r, app, subjects, func(v *evaluation) (FieldAccess, error) {
-		return r.fieldAccess(ctx, v, code)
-	})
-}
-
-func (r *Runtime) fieldAccess(ctx context.Context, v *evaluation, code string) (FieldAccess, error) {
-	result := FieldAccess{}
-	if !v.has(code) {
-		return result, nil
-	}
-	f := in(v.s.app.AppCode, "subject", v.contributors(code))
-	f.Equal["permission_code"] = code
-	rows, e := snapshotRows[FieldGrant](ctx, r.c.store, v.s, f)
-	if e != nil {
-		return nil, e
-	}
-	fields := map[string]bool{}
-	for _, x := range v.s.resources {
-		if x.PermissionCode == code && x.ResourceType == Field {
-			fields[x.ResourceKey] = true
-		}
-	}
-	denied := map[string]bool{}
-	rank := map[FieldEffect]int{Mask: 1, Read: 2, Write: 3}
-	for _, g := range rows {
-		if !fields[g.FieldCode] {
-			continue
-		}
-		if g.Effect == FieldDeny {
-			denied[g.FieldCode] = true
-		} else if rank[g.Effect] > rank[result[g.FieldCode]] {
-			result[g.FieldCode] = g.Effect
-		}
-	}
-	for k := range denied {
-		delete(result, k)
-	}
-	return result, nil
 }
