@@ -1,328 +1,423 @@
-// Package perm 提供多应用 RBAC、数据范围、字段策略与菜单计算。
 package perm
 
 import (
-	"encoding/json"
-	"errors"
-	"fmt"
-	"strings"
+	"slices"
 	"time"
 )
 
-var (
-	ErrNotFound        = errors.New("perm: record not found")
-	ErrInvalid         = errors.New("perm: invalid argument")
-	ErrProtected       = errors.New("perm: deletion protected")
-	ErrMode            = errors.New("perm: unsupported menu mode")
-	ErrNotSingleInRule = errors.New("perm: expected exactly one enabled IN rule")
-	ErrCustomRule      = errors.New("perm: CUSTOM rules require business evaluation")
-	ErrRuleBound       = errors.New("perm: global rule is bound to a permission")
-)
+// MaxResourceMetaBytes 限制单个附属资源 MetaInfo JSON 的最大字节数（32 KiB）。
+const MaxResourceMetaBytes = 32 << 10
 
-type Status string
+// MaxDataRuleExpressionBytes 限制单个数据规则 Expression 的最大字节数（32 KiB）。
+const MaxDataRuleExpressionBytes = 32 << 10
 
-const (
-	Enabled  Status = "enabled"
-	Disabled Status = "disabled"
-)
-
-type Mode string
-
-const (
-	DualTrack        Mode = "DUAL_TRACK"
-	PermissionDriven Mode = "PERMISSION_DRIVEN"
-	UnifiedTree      Mode = "UNIFIED_TREE"
-)
-
-type Contributor string
-
-const (
-	Qualified Contributor = "QUALIFIED"
-	Principal Contributor = "PRINCIPAL"
-)
-
-type Effect string
-
-const (
-	Allow Effect = "ALLOW"
-	Deny  Effect = "DENY"
-)
-
-type ResourceType string
-
-const (
-	API          ResourceType = "API"
-	Button       ResourceType = "BUTTON"
-	Field        ResourceType = "FIELD"
-	MenuResource ResourceType = "MENU"
-)
-
-type ExpressionType string
-
-const (
-	In     ExpressionType = "IN"
-	Custom ExpressionType = "CUSTOM"
-)
-
-type FieldEffect string
-
-const (
-	Write     FieldEffect = "WRITE"
-	Read      FieldEffect = "READ"
-	Mask      FieldEffect = "MASK"
-	FieldDeny FieldEffect = "DENY"
-)
-
-type MenuType string
-
-const (
-	Directory MenuType = "DIR"
-	PageMenu  MenuType = "MENU"
-)
-
-// Subject 是不可变的 TYPE:KEY 主体；角色只由 USER 自动展开。
-type Subject struct{ kind, key string }
-
-// User 构造用户主体。
-func User(key string) Subject { return Sub("USER", key) }
-
-// Role 构造角色主体。
-func Role(key string) Subject { return Sub("ROLE", key) }
-
-// Sub 构造业务主体，参数在调用接口时校验。
-func Sub(kind, key string) Subject { return Subject{kind, key} }
-func (s Subject) String() string   { return s.kind + ":" + s.key }
-func (s Subject) Type() string     { return s.kind }
-func (s Subject) Key() string      { return s.key }
-func (s Subject) valid() bool {
-	return s.kind != "" && !strings.ContainsAny(s.kind, ": \t\n\r") && s.key != "" && len(s.String()) <= 255
-}
-
-// ParseSubject 解析持久化主体。
-func ParseSubject(v string) (Subject, error) {
-	k, id, ok := strings.Cut(v, ":")
-	s := Sub(k, id)
-	if !ok || !s.valid() {
-		return Subject{}, fmt.Errorf("%w: subject %q", ErrInvalid, v)
-	}
-	return s, nil
-}
-func (s Subject) MarshalText() ([]byte, error) {
-	if !s.valid() {
-		return nil, ErrInvalid
-	}
-	return []byte(s.String()), nil
-}
-func (s *Subject) UnmarshalText(v []byte) error {
-	x, e := ParseSubject(string(v))
-	if e == nil {
-		*s = x
-	}
-	return e
-}
-
-// Record 保存数据库主键与时间；业务 API 使用各自的 code。
-type Record struct {
-	ID        uint64    `gorm:"primaryKey" json:"-" yaml:"-"`
-	CreatedAt time.Time `yaml:"-"`
-	UpdatedAt time.Time `yaml:"-"`
-}
-type AppConfig struct {
-	Mode Mode `json:"mode" yaml:"mode"`
-}
+// App 表示应用领域模型。
 type App struct {
-	Record
-	AppCode    string    `gorm:"size:64;uniqueIndex:uk_app_code" yaml:"app_code"`
-	AppName    string    `gorm:"size:128" yaml:"app_name"`
-	Status     Status    `gorm:"size:32" yaml:"status"`
-	Config     AppConfig `gorm:"serializer:json;type:text" yaml:"config"`
-	PermUIDSeq uint64    `yaml:"-"`
-	Revision   uint64    `yaml:"-"`
+	AppCode   string    `json:"app_code"`
+	AppName   string    `json:"app_name"`
+	Status    Status    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func (App) TableName() string { return "auth_app" }
+// CreateAppInput 定义创建应用的入参；AppCode 不超过 64 字节且不允许包含 ':' 或空白字符。
+type CreateAppInput struct {
+	AppCode string
+	AppName string
+	Status  Status
+}
 
+// UpdateAppInput 定义更新应用的入参；Status 为空时保持原状态不变。
+type UpdateAppInput struct {
+	AppName string
+	Status  Status
+}
+
+// SubjectType 表示主体类型的 contributor 配置。
 type SubjectType struct {
-	Record
-	AppCode     string      `gorm:"size:64;uniqueIndex:uk_subject_type" yaml:"-"`
-	SubjectType string      `gorm:"size:32;uniqueIndex:uk_subject_type" yaml:"subject_type"`
-	Contributor Contributor `gorm:"size:16" yaml:"contributor"`
+	AppCode     string      `json:"app_code"`
+	SubjectType string      `json:"subject_type"`
+	Contributor Contributor `json:"contributor"`
+	CreatedAt   time.Time   `json:"created_at"`
+	UpdatedAt   time.Time   `json:"updated_at"`
 }
 
-func (SubjectType) TableName() string { return "auth_subject_type" }
-
-type Permission struct {
-	Record
-	AppCode        string `gorm:"size:64;uniqueIndex:uk_permission;uniqueIndex:uk_perm_uid;index:ix_permission_parent" yaml:"-"`
-	PermissionCode string `gorm:"size:64;uniqueIndex:uk_permission" yaml:"permission_code"`
-	PermissionName string `gorm:"size:128" yaml:"permission_name"`
-	Description    string `gorm:"size:512" yaml:"description"`
-	ParentCode     string `gorm:"size:64;index:ix_permission_parent" yaml:"-"`
-	SortOrder      int    `yaml:"sort_order"`
-	Status         Status `gorm:"size:32" yaml:"status"`
-	PermUID        uint64 `gorm:"uniqueIndex:uk_perm_uid" yaml:"-"`
+// SubjectTypeInput 定义设置主体类型的入参，亦可用于 [AppConfig] 声明式导入导出。
+type SubjectTypeInput struct {
+	SubjectType string      `json:"subject_type" yaml:"subject_type"`
+	Contributor Contributor `json:"contributor" yaml:"contributor"`
 }
 
-func (Permission) TableName() string { return "auth_permission" }
-
-type Resource struct {
-	Record
-	AppCode        string          `gorm:"size:64;uniqueIndex:uk_permission_resource;index:ix_resource_key" yaml:"-"`
-	PermissionCode string          `gorm:"size:64;uniqueIndex:uk_permission_resource" yaml:"-"`
-	ResourceType   ResourceType    `gorm:"size:32;uniqueIndex:uk_permission_resource;index:ix_resource_key" yaml:"type"`
-	ResourceKey    string          `gorm:"size:255;uniqueIndex:uk_permission_resource;index:ix_resource_key" yaml:"key"`
-	Description    string          `gorm:"size:512" yaml:"description"`
-	MetaInfo       json.RawMessage `gorm:"serializer:json;type:text" yaml:"-"`
-	Status         Status          `gorm:"size:32" yaml:"status"`
-}
-
-func (Resource) TableName() string { return "auth_permission_resource" }
-
-type Grant struct {
-	Record
-	AppCode        string `gorm:"size:64;uniqueIndex:uk_grant;index:ix_grant_permission"`
-	Subject        string `gorm:"size:255;uniqueIndex:uk_grant"`
-	PermissionCode string `gorm:"size:64;uniqueIndex:uk_grant;index:ix_grant_permission"`
-	Effect         Effect `gorm:"size:16"`
-}
-
-func (Grant) TableName() string { return "auth_grant" }
-
-type DataRule struct {
-	Record
-	AppCode        string         `gorm:"size:64;uniqueIndex:uk_data_rule" yaml:"-"`
-	RuleCode       string         `gorm:"size:64;uniqueIndex:uk_data_rule" yaml:"rule_code"`
-	RuleName       string         `gorm:"size:128" yaml:"rule_name"`
-	ScopeType      string         `gorm:"size:32" yaml:"scope_type"`
-	ExpressionType ExpressionType `gorm:"size:16" yaml:"expression_type"`
-	Expression     string         `gorm:"type:text" yaml:"expression"`
-	Description    string         `gorm:"size:512" yaml:"description"`
-	Status         Status         `gorm:"size:32" yaml:"status"`
-}
-
-func (DataRule) TableName() string { return "auth_data_rule" }
-
-type PermissionDataRule struct {
-	Record
-	AppCode        string `gorm:"size:64;uniqueIndex:uk_permission_data_rule;index:ix_pdr_rule"`
-	PermissionCode string `gorm:"size:64;uniqueIndex:uk_permission_data_rule"`
-	RuleCode       string `gorm:"size:64;uniqueIndex:uk_permission_data_rule;index:ix_pdr_rule"`
-}
-
-func (PermissionDataRule) TableName() string { return "auth_permission_data_rule" }
-
-type DataGrant struct {
-	Record
-	AppCode  string `gorm:"size:64;uniqueIndex:uk_grant_data_scope;index:ix_data_rule"`
-	Subject  string `gorm:"size:255;uniqueIndex:uk_grant_data_scope"`
-	RuleCode string `gorm:"size:64;uniqueIndex:uk_grant_data_scope;index:ix_data_rule"`
-	ScopeID  string `gorm:"size:128;uniqueIndex:uk_grant_data_scope"`
-}
-
-func (DataGrant) TableName() string { return "auth_grant_data_scope" }
-
-type FieldGrant struct {
-	Record
-	AppCode        string      `gorm:"size:64;uniqueIndex:uk_grant_field_rule;index:ix_field_permission"`
-	Subject        string      `gorm:"size:255;uniqueIndex:uk_grant_field_rule"`
-	PermissionCode string      `gorm:"size:64;uniqueIndex:uk_grant_field_rule;index:ix_field_permission"`
-	FieldCode      string      `gorm:"size:64;uniqueIndex:uk_grant_field_rule"`
-	Effect         FieldEffect `gorm:"size:16"`
-}
-
-func (FieldGrant) TableName() string { return "auth_grant_field_rule" }
-
+// RoleInfo 表示内置角色领域模型。
 type RoleInfo struct {
-	Record
-	AppCode     string `gorm:"size:64;uniqueIndex:uk_role"`
-	RoleCode    string `gorm:"size:64;uniqueIndex:uk_role"`
-	RoleName    string `gorm:"size:128"`
-	Description string `gorm:"size:512"`
-	Status      Status `gorm:"size:32"`
+	AppCode        string    `json:"app_code"`
+	RoleCode       string    `json:"role_code"`
+	RoleName       string    `json:"role_name"`
+	Description    string    `json:"description"`
+	Status         Status    `json:"status"`
+	IsSuper        bool      `json:"is_super"`
+	BoundUserCount int64     `json:"bound_user_count"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
-func (RoleInfo) TableName() string { return "auth_role" }
-
-type UserRole struct {
-	Record
-	AppCode  string `gorm:"size:64;uniqueIndex:uk_user_role;index:ix_user_role_role"`
-	UserID   string `gorm:"size:128;uniqueIndex:uk_user_role"`
-	RoleCode string `gorm:"size:64;uniqueIndex:uk_user_role;index:ix_user_role_role"`
+// RoleBrief 表示角色简要信息，适用于用户分配下拉或批量关联展示。
+type RoleBrief struct {
+	RoleCode string `json:"role_code"`
+	RoleName string `json:"role_name"`
+	Status   Status `json:"status"`
+	IsSuper  bool   `json:"is_super"`
 }
 
-func (UserRole) TableName() string { return "auth_user_role" }
+// CreateRoleInput 定义创建角色的入参；RoleCode 不超过 64 字节且不允许包含 ','。
+type CreateRoleInput struct {
+	RoleCode    string
+	RoleName    string
+	Description string
+	Status      Status
+	IsSuper     bool
+}
 
+// UpdateRoleInput 定义更新角色的入参；不允许修改 IsSuper。
+type UpdateRoleInput struct {
+	RoleCode    string
+	RoleName    string
+	Description string
+	Status      Status
+}
+
+// Permission 表示功能权限领域模型。
+type Permission struct {
+	AppCode        string    `json:"app_code"`
+	PermissionCode string    `json:"permission_code"`
+	PermissionName string    `json:"permission_name"`
+	Description    string    `json:"description"`
+	ParentCode     string    `json:"parent_code"`
+	SortOrder      int       `json:"sort_order"`
+	Status         Status    `json:"status"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// CreatePermissionInput 定义创建功能权限的入参。
+type CreatePermissionInput struct {
+	PermissionCode string
+	PermissionName string
+	Description    string
+	ParentCode     string
+	SortOrder      int
+	Status         Status
+}
+
+// UpdatePermissionInput 定义更新功能权限的入参。
+type UpdatePermissionInput struct {
+	PermissionCode string
+	PermissionName string
+	Description    string
+	ParentCode     string
+	SortOrder      int
+	Status         Status
+}
+
+// ResourceKey 唯一标识某权限下的一项附属资源。
+type ResourceKey struct {
+	PermissionCode string
+	ResourceType   ResourceType
+	ResourceKey    string
+}
+
+// FieldMeta 是库提供的标准 FIELD 附属资源元数据基座（可选使用）；
+// 业务可将其匿名嵌入自定义结构体以扩展字段，通过 [EncodeResourceMeta] / [DecodeResourceMeta] 或 [ResourceMetaJSON.FieldMeta] 读写。
+// 本结构体不实现自定义 JSON 编解码方法，确保匿名嵌入时字段扁平序列化到同一层 JSON 对象。
+type FieldMeta struct {
+	Label    string `json:"label,omitempty" yaml:"label,omitempty"`
+	MaskRule string `json:"mask_rule,omitempty" yaml:"mask_rule,omitempty"`
+}
+
+// Resource 表示权限附属资源领域模型。
+type Resource struct {
+	AppCode        string       `json:"app_code"`
+	PermissionCode string       `json:"permission_code"`
+	ResourceType   ResourceType `json:"resource_type"`
+	ResourceKey    string       `json:"resource_key"`
+	Description    string       `json:"description"`
+	// MetaInfo 存储任意合法 JSON 元数据（上限 [MaxResourceMetaBytes]）；FIELD 资源可使用标准基座 [FieldMeta]，
+	// 通过 [EncodeResourceMeta]、[DecodeResourceMeta] 或 [ResourceMetaJSON.FieldMeta] 读写。
+	MetaInfo  ResourceMetaJSON `json:"meta_info,omitzero"`
+	Status    Status           `json:"status"`
+	CreatedAt time.Time        `json:"created_at"`
+	UpdatedAt time.Time        `json:"updated_at"`
+}
+
+// CreateResourceInput 定义创建附属资源的入参；Status 为空默认取 Enabled。
+type CreateResourceInput struct {
+	PermissionCode string
+	ResourceType   ResourceType
+	ResourceKey    string
+	Description    string
+	// MetaInfo 可通过 [EncodeResourceMeta] 将 [FieldMeta]、嵌入 [FieldMeta] 的自定义结构体或任意 JSON 值编码生成。
+	MetaInfo ResourceMetaJSON
+	Status   Status
+}
+
+// UpdateResourceInput 定义更新附属资源的入参；Status 为空时保持原状态不变。
+type UpdateResourceInput struct {
+	PermissionCode string
+	ResourceType   ResourceType
+	ResourceKey    string
+	Description    string
+	// MetaInfo 可通过 [EncodeResourceMeta] 将 [FieldMeta]、嵌入 [FieldMeta] 的自定义结构体或任意 JSON 值编码生成。
+	MetaInfo ResourceMetaJSON
+	Status   Status
+}
+
+// ResourceFilter 控制 ListAppResources 的查询范围。
+type ResourceFilter struct {
+	PermissionCode string
+	ResourceType   ResourceType
+	EnabledOnly    bool
+}
+
+// Grant 表示主体功能权限授权条目。
+type Grant struct {
+	PermissionCode string `json:"permission_code"`
+	Effect         Effect `json:"effect"`
+}
+
+// DataRule 表示数据权限规则领域模型。
+type DataRule struct {
+	AppCode        string         `json:"app_code"`
+	RuleCode       string         `json:"rule_code"`
+	RuleName       string         `json:"rule_name"`
+	ScopeType      string         `json:"scope_type"`
+	ExpressionType ExpressionType `json:"expression_type"`
+	Expression     string         `json:"expression"`
+	Description    string         `json:"description"`
+	Status         Status         `json:"status"`
+	CreatedAt      time.Time      `json:"created_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
+}
+
+// CreateDataRuleInput 定义创建数据规则的入参；ScopeType 与 ExpressionType 创建后不可修改。
+type CreateDataRuleInput struct {
+	RuleCode       string
+	RuleName       string
+	ScopeType      string
+	ExpressionType ExpressionType
+	Expression     string
+	Description    string
+	Status         Status
+}
+
+// UpdateDataRuleInput 定义更新数据规则的入参；不允许修改 ScopeType 与 ExpressionType。
+type UpdateDataRuleInput struct {
+	RuleCode    string
+	RuleName    string
+	Expression  string
+	Description string
+	Status      Status
+}
+
+// MenuMeta 是库提供的标准前端菜单元数据基座（可选使用）；
+// 业务可将其匿名嵌入自定义结构体以扩展字段，通过 [EncodeMenuMeta] / [DecodeMenuMeta] 或 [MenuMetaJSON.Standard] 读写。
+// 本结构体不实现自定义 JSON 编解码方法，确保匿名嵌入时字段扁平序列化到同一层 JSON 对象。
 type MenuMeta struct {
-	MenuName  string          `json:"menu_name,omitempty" yaml:"menu_name"`
-	MenuType  MenuType        `json:"menu_type" yaml:"menu_type"`
-	Path      string          `json:"path,omitempty" yaml:"path"`
-	Component string          `json:"component,omitempty" yaml:"component"`
-	Icon      string          `json:"icon,omitempty" yaml:"icon"`
-	SortOrder int             `json:"sort_order" yaml:"sort_order"`
-	IsVisible *bool           `json:"is_visible,omitempty" yaml:"is_visible"`
-	Redirect  string          `json:"redirect,omitempty" yaml:"redirect"`
-	Meta      json.RawMessage `gorm:"serializer:json;type:text" json:"meta,omitempty" yaml:"-"`
+	Path      string `json:"path,omitempty" yaml:"path,omitempty"`
+	Component string `json:"component,omitempty" yaml:"component,omitempty"`
+	Icon      string `json:"icon,omitempty" yaml:"icon,omitempty"`
+	Redirect  string `json:"redirect,omitempty" yaml:"redirect,omitempty"`
+	Hidden    bool   `json:"hidden,omitempty" yaml:"hidden,omitempty"`
 }
+
+// Menu 表示菜单领域模型。
 type Menu struct {
-	Record
-	AppCode    string `gorm:"size:64;uniqueIndex:uk_menu;index:ix_menu_parent" yaml:"-"`
-	ParentCode string `gorm:"size:64;index:ix_menu_parent" yaml:"-"`
-	MenuCode   string `gorm:"size:64;uniqueIndex:uk_menu" yaml:"menu_code"`
-	MenuMeta   `gorm:"embedded" yaml:",inline"`
-	Status     Status `gorm:"size:32" yaml:"status"`
+	AppCode    string `json:"app_code"`
+	ParentCode string `json:"parent_code"`
+	MenuCode   string `json:"menu_code"`
+	MenuName   string `json:"menu_name"`
+	SortOrder  int    `json:"sort_order"`
+	IsPublic   bool   `json:"is_public"`
+	// Meta 存储 JSON 对象格式的菜单元数据（上限 [MaxMenuMetaBytes]）；可使用标准基座 [MenuMeta] 或其匿名嵌入扩展结构体，
+	// 通过 [EncodeMenuMeta]、[DecodeMenuMeta] 或 [MenuMetaJSON.Standard] 读写。
+	Meta      MenuMetaJSON `json:"meta,omitzero"`
+	Status    Status       `json:"status"`
+	CreatedAt time.Time    `json:"created_at"`
+	UpdatedAt time.Time    `json:"updated_at"`
 }
 
-func (Menu) TableName() string { return "auth_menu" }
-
-type MenuGrant struct {
-	Record
-	AppCode  string `gorm:"size:64;uniqueIndex:uk_menu_grant;index:ix_menu_grant_menu"`
-	Subject  string `gorm:"size:255;uniqueIndex:uk_menu_grant"`
-	MenuCode string `gorm:"size:64;uniqueIndex:uk_menu_grant;index:ix_menu_grant_menu"`
-	Effect   Effect `gorm:"size:16"`
+// CreateMenuInput 定义创建菜单的入参；Status 为空默认取 Enabled。
+type CreateMenuInput struct {
+	MenuCode   string
+	ParentCode string
+	MenuName   string
+	SortOrder  int
+	IsPublic   bool
+	// Meta 可通过 [EncodeMenuMeta] 将 [MenuMeta] 或嵌入 [MenuMeta] 的自定义结构体编码生成。
+	Meta   MenuMetaJSON
+	Status Status
 }
 
-func (MenuGrant) TableName() string { return "auth_menu_grant" }
+// UpdateMenuInput 定义更新菜单的入参；Status 为空时保持原状态不变。
+type UpdateMenuInput struct {
+	MenuCode   string
+	ParentCode string
+	MenuName   string
+	SortOrder  int
+	IsPublic   bool
+	// Meta 可通过 [EncodeMenuMeta] 将 [MenuMeta] 或嵌入 [MenuMeta] 的自定义结构体编码生成。
+	Meta   MenuMetaJSON
+	Status Status
+}
 
+// MenuPermission 表示菜单与功能权限的关联条目。
 type MenuPermission struct {
-	Record
-	AppCode        string `gorm:"size:64;uniqueIndex:uk_menu_permission;index:ix_mp_permission"`
-	MenuCode       string `gorm:"size:64;uniqueIndex:uk_menu_permission"`
-	PermissionCode string `gorm:"size:64;uniqueIndex:uk_menu_permission;index:ix_mp_permission"`
+	MenuCode       string `json:"menu_code"`
+	PermissionCode string `json:"permission_code"`
 }
 
-func (MenuPermission) TableName() string { return "auth_menu_permission" }
+// PermissionDataRule 表示功能权限与数据规则的绑定关系。
+type PermissionDataRule struct {
+	PermissionCode string `json:"permission_code"`
+	RuleCode       string `json:"rule_code"`
+}
 
-// MenuNode 是运行时菜单，Children 按排序值与 code 稳定排序。
+// FieldGrant 表示主体字段级授权条目。
+type FieldGrant struct {
+	FieldCode string      `json:"field_code"`
+	Effect    FieldEffect `json:"effect"`
+}
+
+// MenuNode 表示运行时或管理端返回的树形菜单节点。
 type MenuNode struct {
-	MenuCode string `json:"menu_code"`
-	MenuMeta
-	Children []*MenuNode `json:"children,omitempty"`
+	MenuCode  string `json:"menu_code"`
+	MenuName  string `json:"menu_name"`
+	SortOrder int    `json:"sort_order"`
+	IsPublic  bool   `json:"is_public,omitempty"`
+	// Meta 为原始 JSON 对象；可通过 [MenuMetaJSON.Standard]、[DecodeMenuMeta] 或整树解码函数 [DecodeMenuTree] 转为强类型结构。
+	Meta     MenuMetaJSON `json:"meta,omitzero"`
+	Children []*MenuNode  `json:"children,omitempty"`
 }
+
+// TypedMenuNode 表示将 Meta 解码为强类型结构体的树形菜单节点。
+type TypedMenuNode[M any] struct {
+	MenuCode  string              `json:"menu_code"`
+	MenuName  string              `json:"menu_name"`
+	SortOrder int                 `json:"sort_order"`
+	IsPublic  bool                `json:"is_public,omitempty"`
+	Meta      M                   `json:"meta,omitzero"`
+	Children  []*TypedMenuNode[M] `json:"children,omitempty"`
+}
+
+// PermissionNode 表示管理端返回的树形权限节点。
 type PermissionNode struct {
 	Permission
 	Children []*PermissionNode `json:"children,omitempty"`
 }
 
-// DataScope 分发规则和授权范围；All 为 true 时 IDs 为空。
-type DataScope struct {
-	Rule DataRule
-	All  bool
-	IDs  []string
+// DataScopeGrant 表示主体在某数据规则下直接配置的数据范围；All 为 true 时表示全量权限且 IDs 为空。
+type DataScopeGrant struct {
+	All bool     `json:"all"`
+	IDs []string `json:"ids"`
 }
 
-// FieldAccess 仅包含可见字段；MASK 需要业务自行执行脱敏。
+// AllDataScope 构造全量数据范围授权。
+func AllDataScope() DataScopeGrant {
+	return DataScopeGrant{All: true}
+}
+
+// DataScopeIDs 构造指定 ID 集合的数据范围授权。
+func DataScopeIDs(ids ...string) DataScopeGrant {
+	return DataScopeGrant{IDs: ids}
+}
+
+// DataScope 分发规则和合并后的有效范围；All 为 true 时 IDs 为空。
+type DataScope struct {
+	Rule DataRule `json:"rule"`
+	All  bool     `json:"all"`
+	IDs  []string `json:"ids"`
+}
+
+// IsCustom 判断当前数据规则是否为由业务侧自行解释 Expression 的 CUSTOM 规则。
+func (d DataScope) IsCustom() bool {
+	return d.Rule.ExpressionType == Custom
+}
+
+// IsEmpty 判断当前数据范围是否确定为空（非全量且无任何具体范围标识）；
+// 对 CUSTOM 规则始终返回 false，避免非 IN 表达式规则在调用侧被误判为无数据权限。
+func (d DataScope) IsEmpty() bool {
+	if d.IsCustom() {
+		return false
+	}
+	return !d.All && len(d.IDs) == 0
+}
+
+// Contains 判断当前数据范围是否包含指定的具体 scopeID（不含空字符串与 "*" 通配哨兵）。
+// 该方法面向 IN 规则；CUSTOM 规则仍需业务侧结合 Rule.Expression 自行评估。
+func (d DataScope) Contains(scopeID string) bool {
+	if scopeID == "" || scopeID == "*" {
+		return false
+	}
+	if d.All {
+		return true
+	}
+	return slices.Contains(d.IDs, scopeID)
+}
+
+// FieldAccess 表示功能权限下的字段裁决映射；MASK 需要业务自行执行脱敏。
+// 运行时（APIDecision.FieldAccess / PermissionScope.FieldAccess）仅包含最终可见档位（WRITE、READ、MASK），
+// 控制平面（SetFieldGrants / GetFieldGrants / ListFieldGrants）可读写包含 FieldDeny 在内的四档显式规则。
 type FieldAccess map[string]FieldEffect
 
-func (f FieldAccess) CanRead(code string) bool  { return f[code] == Read || f[code] == Write }
+// IsVisible 判断字段是否对主体可见（WRITE、READ 或 MASK）；返回 false 表示隐藏。
+func (f FieldAccess) IsVisible(code string) bool {
+	effect := f[code]
+	return effect == Write || effect == Read || effect == Mask
+}
+
+// NeedMask 判断字段是否需要业务侧脱敏展示（MASK）。
+func (f FieldAccess) NeedMask(code string) bool { return f[code] == Mask }
+
+// CanRead 判断字段是否允许明文读取（READ 或 WRITE）。
+func (f FieldAccess) CanRead(code string) bool { return f[code] == Read || f[code] == Write }
+
+// CanWrite 判断字段是否允许写入（WRITE）。
 func (f FieldAccess) CanWrite(code string) bool { return f[code] == Write }
 
-type DeleteOptions struct{ Force bool }
+// DeleteOptions 控制删除保护行为。
+type DeleteOptions struct {
+	Force bool
+}
+
+// ImportOptions 控制全量声明式导入（ImportConfig / ImportJSON / ImportYAML）的删除保护行为。
+// 默认（AllowDelete=false）下，若导入会导致删除存量顶级定义（权限、数据规则、菜单、主体类型）
+// 或 FIELD 资源（防止级联清空关联字段授权），则直接返回 ErrProtected 并回滚事务；
+// 设为 true 时放行上述对象的级联删除（同步清理关联授权表）。
+// 对象内部的属性变更（API/BUTTON 资源、权限-规则绑定、菜单-权限关联）始终按配置全量同步。
+type ImportOptions struct {
+	AllowDelete bool
+}
+
+// PageOptions 定义分页查询参数。
 type PageOptions struct {
-	Offset, Limit   int
+	Offset          int
+	Limit           int
 	IncludeDisabled bool
 }
+
+// RoleListOptions 定义角色分页与筛选参数。
+// Status 指定时按该状态精确筛选；Status 为空时，IncludeDisabled 为 false 仅返回启用角色，为 true 返回全部状态。
+// Keyword 去除首尾空白后非空时，直接以 "%keyword%" 对 role_code 与 role_name 执行底层数据库 SQL LIKE 匹配（不做库内大小写转换或通配符转义，建议业务侧自行统一大小写规范）。
+type RoleListOptions struct {
+	Offset          int
+	Limit           int
+	IncludeDisabled bool
+	Status          Status
+	Keyword         string
+	IsSuper         *bool
+}
+
+// Page 表示通用分页查询结果。
 type Page[T any] struct {
-	Items []T
-	Total int64
+	Items []T   `json:"items"`
+	Total int64 `json:"total"`
 }
