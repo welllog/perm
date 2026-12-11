@@ -175,17 +175,7 @@ func (a *Admin) SetPermissionGrants(ctx context.Context, appCode string, subject
 	if err != nil {
 		return err
 	}
-	return a.writeTx(ctx, appCode, func(tx storeTx) (uint64, []string, error) {
-		writes, err := validatePermissionGrantsTx(ctx, tx, appCode, subject, grants, codes)
-		if err != nil {
-			return 0, nil, err
-		}
-		changed, err := tx.ReplacePermissionGrants(ctx, appCode, subject.String(), writes)
-		if err != nil || !changed {
-			return 0, nil, err
-		}
-		return 0, []string{cacheKeySubjectGrants(appCode, subject)}, nil
-	})
+	return a.setPermissionGrants(ctx, appCode, subject, grants, codes)
 }
 
 // AddPermissionGrants 增量新增或更新主体的功能授权（仅修改传入权限键，不影响其他已有授权）；空切片为无操作。
@@ -203,16 +193,7 @@ func (a *Admin) AddPermissionGrants(ctx context.Context, appCode string, subject
 	if err != nil {
 		return err
 	}
-	return a.writeTx(ctx, appCode, func(tx storeTx) (uint64, []string, error) {
-		writes, err := validatePermissionGrantsTx(ctx, tx, appCode, subject, grants, codes)
-		if err != nil {
-			return 0, nil, err
-		}
-		if err := tx.UpsertPermissionGrants(ctx, appCode, subject.String(), writes); err != nil {
-			return 0, nil, err
-		}
-		return 0, []string{cacheKeySubjectGrants(appCode, subject)}, nil
-	})
+	return a.addPermissionGrants(ctx, appCode, subject, grants, codes)
 }
 
 // RemovePermissionGrants 增量回收主体在指定权限编码上的功能授权；空切片或未授予项均安全忽略。
@@ -256,6 +237,62 @@ func (a *Admin) GetPermissionGrants(ctx context.Context, appCode string, subject
 		return nil, fmt.Errorf("%w: subject", ErrInvalid)
 	}
 	return a.client.store.ListPermissionGrants(ctx, appCode, subject.String(), includeDisabled)
+}
+
+// SetAllowPermissions 纯 ALLOW 场景的简化全量授权接口（自动去重 permCodes，回收权限请复用 [Admin.RemovePermissionGrants]）；
+// 注意：本操作会完整覆盖主体原有全部功能授权（包含历史 DENY 记录），仅适用于不使用 DENY 的主体。
+func (a *Admin) SetAllowPermissions(ctx context.Context, appCode string, subject Subject, permCodes []string) error {
+	if !subject.Valid() {
+		return fmt.Errorf("%w: subject", ErrInvalid)
+	}
+	if err := validateCodeSlice(permCodes, "permission_code", validateCode); err != nil {
+		return err
+	}
+	// 设计取舍（Intentional Trade-off）：纯 ALLOW 简化全量接口刻意作为 SetPermissionGrants 的薄包装，
+	// 不检测也不拦截主体存量中的 DENY 记录，以避免引入额外写路径分支；重复 permCodes 自动去重以对齐同库 []string 授权接口。
+	// 适用前提：仅用于纯 ALLOW 业务主体，或调用方明确接受以纯 ALLOW 全量覆盖；需保留混合 DENY 时请改用 SetPermissionGrants。
+	uniqueCodes := uniqueSorted(permCodes)
+	return a.setPermissionGrants(ctx, appCode, subject, AllowGrants(uniqueCodes...), uniqueCodes)
+}
+
+// AddAllowPermissions 纯 ALLOW 场景的简化增量授权接口（自动去重 permCodes，空切片为无操作）；
+// 若目标权限原为 DENY，将被覆盖为 ALLOW。
+func (a *Admin) AddAllowPermissions(ctx context.Context, appCode string, subject Subject, permCodes []string) error {
+	if len(permCodes) == 0 {
+		return a.AddPermissionGrants(ctx, appCode, subject, nil)
+	}
+	if !subject.Valid() {
+		return fmt.Errorf("%w: subject", ErrInvalid)
+	}
+	if err := validateCodeSlice(permCodes, "permission_code", validateCode); err != nil {
+		return err
+	}
+	// 设计取舍（Intentional Trade-off）：增量纯 ALLOW 接口刻意不拦截目标权限上已有的 DENY，直接覆盖为 ALLOW，
+	// 与 SetAllowPermissions 保持一致的薄包装语义；需严格区分 ALLOW/DENY 时请使用 AddPermissionGrants。
+	uniqueCodes := uniqueSorted(permCodes)
+	return a.addPermissionGrants(ctx, appCode, subject, AllowGrants(uniqueCodes...), uniqueCodes)
+}
+
+// GetAllowPermissions 纯 ALLOW 场景的简化授权读取接口，仅返回主体直接绑定的 ALLOW 权限编码列表（过滤 DENY）；
+// 回收权限请直接复用 [Admin.RemovePermissionGrants]。
+// 注意：
+//   - 管理端编辑授权回显并用于后续全量 [Admin.SetAllowPermissions] 保存时，请传入 includeDisabled=true，
+//     避免过滤掉已禁用权限导致其历史授权在保存时被清空；
+//   - 若主体混用了 DENY 规则，请使用 [Admin.GetPermissionGrants] 回显并保存，避免回写时静默丢失 DENY 记录。
+func (a *Admin) GetAllowPermissions(ctx context.Context, appCode string, subject Subject, includeDisabled bool) ([]string, error) {
+	grants, err := a.GetPermissionGrants(ctx, appCode, subject, includeDisabled)
+	if err != nil {
+		return nil, err
+	}
+	// 设计取舍（Intentional Trade-off）：仅过滤输出 Effect == Allow 的编码，不因存量存在 DENY 而报错，
+	// 保持读取接口无副作用且语义单一；混合模式主体须使用 GetPermissionGrants。
+	codes := make([]string, 0, len(grants))
+	for _, g := range grants {
+		if g.Effect == Allow {
+			codes = append(codes, g.PermissionCode)
+		}
+	}
+	return codes, nil
 }
 
 // SetDataScopes 全量覆盖某主体在某数据规则下的数据范围配置；All 为 true 时自动清理已有离散 scope_id 并以内部通配标识落库，禁止在 IDs 中传入 "*"。
@@ -527,6 +564,33 @@ func (a *Admin) mutateRoleUsers(
 			return 0, nil, nil
 		}
 		return 0, cacheKeysUserRoles(appCode, uniqueUsers), nil
+	})
+}
+
+func (a *Admin) setPermissionGrants(ctx context.Context, appCode string, subject Subject, grants []Grant, codes []string) error {
+	return a.writeTx(ctx, appCode, func(tx storeTx) (uint64, []string, error) {
+		writes, err := validatePermissionGrantsTx(ctx, tx, appCode, subject, grants, codes)
+		if err != nil {
+			return 0, nil, err
+		}
+		changed, err := tx.ReplacePermissionGrants(ctx, appCode, subject.String(), writes)
+		if err != nil || !changed {
+			return 0, nil, err
+		}
+		return 0, []string{cacheKeySubjectGrants(appCode, subject)}, nil
+	})
+}
+
+func (a *Admin) addPermissionGrants(ctx context.Context, appCode string, subject Subject, grants []Grant, codes []string) error {
+	return a.writeTx(ctx, appCode, func(tx storeTx) (uint64, []string, error) {
+		writes, err := validatePermissionGrantsTx(ctx, tx, appCode, subject, grants, codes)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := tx.UpsertPermissionGrants(ctx, appCode, subject.String(), writes); err != nil {
+			return 0, nil, err
+		}
+		return 0, []string{cacheKeySubjectGrants(appCode, subject)}, nil
 	})
 }
 

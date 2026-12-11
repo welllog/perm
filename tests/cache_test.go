@@ -163,9 +163,13 @@ type shortMGetCache struct {
 }
 
 func (c *shortMGetCache) MGet(ctx context.Context, keys []string) ([][]byte, []bool, error) {
-	if c.shortPrefix != "" && len(keys) > 0 && strings.HasPrefix(keys[0], c.shortPrefix) {
-		c.triggered.Store(true)
-		return nil, nil, nil // 故意返回短切片测试越界防御
+	if c.shortPrefix != "" {
+		for _, k := range keys {
+			if strings.HasPrefix(k, c.shortPrefix) {
+				c.triggered.Store(true)
+				return nil, nil, nil // 故意返回短切片测试越界防御
+			}
+		}
 	}
 	return c.Cache.MGet(ctx, keys)
 }

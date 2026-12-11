@@ -22,7 +22,7 @@
 1. **内部抽象边界与时区统一**：控制平面与运行时均面向内部私有接口 `storeReader`、`storeTx` 与 `storeBackend` 编程，`sqlStore` 作为内置实现直接基于 Go 标准库 `database/sql` 构建，由调用方在 `perm.Options` 中传入配置好连接池的 `*sql.DB`、`Dialect`（`MySQL`、`Postgres`、`SQLite`）与可选 `Location`（默认 `time.Local`，统一控制写库时间戳与读出 `sqlTime` 解析时区）。对于 `ExportConfig` / `ExportYAML` / `ExportJSON` 等跨多表一致性读取场景，通过 `ReadTransaction` 开启只读快照事务（`MySQL`/`Postgres` 使用 `REPEATABLE READ + ReadOnly`，`SQLite` 使用 `ReadOnly`，前提是 DSN 不设置 `_txlock=immediate`，否则 `go-sqlite3` 会忽略 `ReadOnly` 并以 `BEGIN IMMEDIATE` 阻塞并发写）；`SQLite` 写事务则绑定单连接直接以 `BEGIN IMMEDIATE` 启动（失败回滚带 `5s` 超时与 `driver.ErrBadConn` 连接剔除），避免并发锁升级死锁。
 2. **多方言 SQL、单语句合并与差集 Diff 写入（`store_dialect.go`、`store_sql_*.go`）**：
    - `Postgres` 自动通过 `Dialect.rebind` 将参数占位符 `?` 重写为 `$1, $2, ...`（同时跳过单引号字面量内的字符）。
-   - 控制平面静态元数据变更使用 `LockApp` + `IncrementAppRevision`（`MySQL`/`Postgres` 下执行 `SELECT ... FOR UPDATE` 后直接 `UPDATE revision = revision + 1` 并由内存计算 `appMeta.Revision + 1`，省去冗余回查；`SQLite` 依靠写事务串行特性保障互斥）。对于直接修改 `auth_app` 行的 `UpdateApp` / `SetAppStatus` / `ImportConfig`，需要递增版本时将属性更新与 `revision = revision + 1` 合并为单条 `UPDATE`；对于仅影响展示或管理端排布且不改变运行时鉴权结果的写入——包括 `UpdateApp` 仅改名称、`UpdatePermission`/`MovePermission` 未改变状态、以及 `CreateDataRule`/`UpdateDataRule`/`ImportConfig` 新建或持续禁用态规则及仅改展示文案——均不递增 `revision`，避免无关变更触发全局 L1 缓存重建。**角色定义（`CreateRole`/`UpdateRole`/`SetRoleStatus`/`DeleteRole`）与静态元数据彻底解耦，一律不递增 `revision` 且不持应用级 `LockApp`**，提交后精准删除对应 L2 `role:` 键（`CreateRole` 仅做普通 `GetApp` 校验；`UpdateRole` 改状态、`SetRoleStatus` 与 `DeleteRole` 使用单角色行锁 `LockRoleForUpdate`）；全部级联删表路径（`DeleteAppCascade`、`DeleteRoleCascade`、`DeletePermissionsCascade`、`DeleteMenusCascade`、`DeleteDataRulesCascade`、`DeleteResourcesCascade`、`PurgeSubject`）均已对齐全局统一删表拓扑序，降低并发删除时的跨表死锁风险。
+   - 控制平面静态元数据变更使用 `LockApp` + `IncrementAppRevision`（`MySQL`/`Postgres` 下执行 `SELECT ... FOR UPDATE` 后直接 `UPDATE revision = revision + 1` 并由内存计算 `appMeta.Revision + 1`，省去冗余回查；`SQLite` 依靠写事务串行特性保障互斥）。对于直接修改 `auth_app` 行的 `UpdateApp` / `SetAppStatus` / `ImportConfig`，需要递增版本时将属性更新与 `revision = revision + 1` 合并为单条 `UPDATE`；对于仅影响展示或管理端排布且不改变运行时鉴权结果的写入——包括 `UpdateApp` 仅改名称、`auth_permission_group` 增删改、`UpdatePermission` 未改变状态（含 `group_code`/`depends_on`/`sort_order` 与文案变更）、以及 `CreateDataRule`/`UpdateDataRule`/`ImportConfig` 新建或持续禁用态规则及仅改展示文案——均不递增 `revision`，避免无关变更触发全局 L1 缓存重建。**角色定义（`CreateRole`/`UpdateRole`/`SetRoleStatus`/`DeleteRole`）与静态元数据彻底解耦，一律不递增 `revision` 且不持应用级 `LockApp`**，提交后精准删除对应 L2 `role:` 键（`CreateRole` 仅做普通 `GetApp` 校验；`UpdateRole` 改状态、`SetRoleStatus` 与 `DeleteRole` 使用单角色行锁 `LockRoleForUpdate`）；全部级联删表路径（`DeleteAppCascade`、`DeleteRoleCascade`、`DeletePermissionsCascade`、`DeleteMenusCascade`、`DeleteDataRulesCascade`、`DeleteResourcesCascade`、`PurgeSubject`）均已对齐全局统一删表拓扑序，降低并发删除时的跨表死锁风险。
    - 高频全量授权覆盖（`SetPermissionGrants`、`SetDataScopes`、`SetUserRoles`、`SetFieldGrants`）采用事务内 `SELECT ... FOR UPDATE` 差集对比（Diff），仅对实际新增/变更/移除条目执行分批删改插，无变更时 0 写库且不误删 L2 缓存，保留存量记录主键与 `created_at`/`updated_at` 审计时间；同时统一采用无父表 `FOR SHARE` 锁的存在性与超管保护校验，避免在 `auth_app` / `auth_role` 热点行上产生锁争用。针对 `Postgres` 默认 `READ COMMITTED` 无范围锁特性，单主体授权与撤权写路径额外按主体获取事务级咨询锁 `pg_advisory_xact_lock`（`ur`/`gr`/`dr`/`fr` 严格先于行锁，`PurgeSubject` 按 `gr -> fr -> dr -> (USER) ur` 全局顺序加锁；按角色大批量写用户的 `AddRoleUsers`/`RemoveRoleUsers` 故意不逐用户加咨询锁）。
    - 按 `queryBatchSize = 500`、`writeBatchSize = 200`、`updateCaseBatchSize = 100`、`deleteTupleBatchSize = 100` 对大数据量操作（如千级 `AddRoleUsers`、批量 `UpdatePermissions` / `ReplacePermissionGrants` / `UpsertPermissionGrants`）自动分片，通过内部轻量构造器（`buildInsertSQL`、`whereBuilder`、`buildTupleOrClause`、`caseUpdateBuilder`）及方言方法生成多行 `INSERT`、`INSERT IGNORE` / `ON CONFLICT DO NOTHING`、MySQL 家族 `ON DUPLICATE KEY UPDATE col = VALUES(col)`（旧式语法，兼容 TiDB/MariaDB 等不支持 8.0.19+ 行别名的家族成员，取舍见 `buildUpsertSQL` 注释）/ `ON CONFLICT DO UPDATE` 以及 `CASE WHEN` 批量更新语句；MySQL DDL 采用 `utf8mb4_bin`（`PAD SPACE`，兼容 MariaDB 等家族成员）并配合入口拒绝业务标识符、`scopeID` 与 API `resource_key` 首尾空白的约束保持跨库一致；`ListRoles` 关键字直接下推 `(role_code LIKE ? OR role_name LIKE ?)` 由底层数据库排序规则处理；主体类型前缀清理（`subjectTypePrefixClause`）在 `SQLite` 下采用 `BINARY` 字典序半开区间 `(col >= st+":" AND col < st+";")`，在 `MySQL`/`Postgres` 下采用转义后的 `LIKE ... ESCAPE '!'`，确保严格大小写敏感且 `_`/`%` 不产生通配误删。
 3. **幂等错误翻译（`store_err.go`）**：
@@ -36,7 +36,7 @@
 
 ---
 
-## 2. 数据库模型（13 张核心表）
+## 2. 数据库模型（14 张核心表）
 
 内置建表脚本按方言位于 `schema/{mysql,postgres,sqlite}/0001_init.sql`，可通过 `perm.SchemaSQL(dialect)` 导出审阅或由 `perm.Migrate(ctx, db, dialect)` 幂等执行。
 
@@ -46,7 +46,8 @@
 | `auth_subject_type` | 自定义主体类型配置表，定义各主体类型的 `contributor`（`PRINCIPAL` 或 `QUALIFIED`）语义 |
 | `auth_role` | 应用内角色定义表，支持启停状态与 `is_super` 超级角色标识（启用态超级角色享有全部启用权限与全量数据范围及字段写权限） |
 | `auth_user_role` | 用户与角色的多对多绑定关系表（按 `(app_code, role_code, user_id)` 建索引 `ix_user_role_role` 支撑按角色反查用户） |
-| `auth_permission` | 树形功能权限表，在应用内为每条权限分配单调且永不复用的整型 `perm_uid`（与 `bitmap.MaxPermUID` 对齐），支持紧凑位图存储 |
+| `auth_permission_group` | 可选的功能权限分组表，仅用于管理端两级分组视图（`GetPermissionGroupView`）展示；增删改不递增 `revision`，删除分组时自动清空下属权限的 `group_code` |
+| `auth_permission` | 扁平功能权限表，支持可选的 `group_code` 分组归属与 `depends_on` JSON 数组（纯前端展示元数据），在应用内为每条权限分配单调且永不复用的整型 `perm_uid`（与 `bitmap.MaxPermUID` 对齐），支持紧凑位图存储 |
 | `auth_permission_resource` | 权限附属资源表，统一管理 `API`（路由模式）、`BUTTON`（前端按钮）与 `FIELD`（受控字段）三类资源及 `meta_info` |
 | `auth_grant` | 主体功能授权表，记录主体与权限的 `ALLOW` / `DENY` 授权关系，并冗余不可变 `perm_uid` 与覆盖索引 `ix_grant_runtime (app_code, subject, perm_uid, effect)` 消除运行时 `JOIN` |
 | `auth_data_rule` | 数据权限规则定义表，包含 `scope_type` 与表达类型（`IN` / `CUSTOM`）及规则表达式 |

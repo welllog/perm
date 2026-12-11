@@ -24,7 +24,7 @@ func TestAppClientConvenienceView(t *testing.T) {
 	require.NoError(t, a.CreatePermission(ctx, perm.CreatePermissionInput{
 		PermissionCode: "orders:view",
 		PermissionName: "查看订单",
-		ParentCode:     "",
+		GroupCode:      "",
 		SortOrder:      7,
 		Description:    "订单只读",
 	}))
@@ -377,7 +377,7 @@ func TestRemovePermissionGrantsPurgeSubjectAndDeleteApp(t *testing.T) {
 	require.ErrorIs(t, err, perm.ErrNotFound)
 
 	tables := []string{
-		"auth_app", "auth_subject_type", "auth_role", "auth_permission",
+		"auth_app", "auth_subject_type", "auth_role", "auth_permission_group", "auth_permission",
 		"auth_permission_resource", "auth_menu", "auth_menu_permission",
 		"auth_data_rule", "auth_permission_data_rule", "auth_user_role",
 		"auth_grant", "auth_grant_data_scope", "auth_grant_field_rule",

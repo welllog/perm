@@ -5,6 +5,13 @@ import (
 	"slices"
 )
 
+func nonEmptyMenuMeta(meta MenuMetaJSON) MenuMetaJSON {
+	if len(meta) == 0 {
+		return nil
+	}
+	return meta
+}
+
 func cloneMenuMeta(meta MenuMetaJSON) MenuMetaJSON {
 	if len(meta) == 0 {
 		return nil
@@ -53,7 +60,7 @@ func buildMenuTreeNodes(menus map[string]Menu, selected map[string]bool) []*Menu
 				MenuName:  menu.MenuName,
 				SortOrder: menu.SortOrder,
 				IsPublic:  menu.IsPublic,
-				Meta:      cloneMenuMeta(menu.Meta),
+				Meta:      nonEmptyMenuMeta(menu.Meta),
 			}
 		}
 	}
@@ -156,7 +163,7 @@ func compileMenuRuntimeMeta(menus []Menu, links []MenuPermission) *menuRuntimeMe
 			menuName:  menu.MenuName,
 			sortOrder: menu.SortOrder,
 			isPublic:  menu.IsPublic,
-			meta:      cloneMenuMeta(menu.Meta),
+			meta:      nonEmptyMenuMeta(menu.Meta),
 			permCodes: permsByMenu[menu.MenuCode],
 		})
 		for _, child := range childrenByParent[menu.MenuCode] {

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"unicode/utf8"
 
+	"github.com/welllog/golib/setz"
 	"gopkg.in/yaml.v3"
 )
 
@@ -83,14 +84,15 @@ func (a *Admin) ExportJSON(ctx context.Context, appCode string, writer io.Writer
 }
 
 type appConfigSnapshot struct {
-	app             App
-	subjectTypes    []SubjectType
-	dataRules       []DataRule
-	permissions     []Permission
-	resources       []Resource
-	menus           []Menu
-	permDataRules   []PermissionDataRule
-	menuPermissions []MenuPermission
+	app              App
+	subjectTypes     []SubjectType
+	dataRules        []DataRule
+	permissionGroups []PermissionGroup
+	permissions      []Permission
+	resources        []Resource
+	menus            []Menu
+	permDataRules    []PermissionDataRule
+	menuPermissions  []MenuPermission
 }
 
 func loadAppConfigSnapshot(ctx context.Context, r storeReader, appCode string) (appConfigSnapshot, error) {
@@ -105,6 +107,9 @@ func loadAppConfigSnapshot(ctx context.Context, r storeReader, appCode string) (
 		return appConfigSnapshot{}, err
 	}
 	if snap.dataRules, err = r.ListDataRules(ctx, appCode, true); err != nil {
+		return appConfigSnapshot{}, err
+	}
+	if snap.permissionGroups, err = r.ListPermissionGroups(ctx, appCode); err != nil {
 		return appConfigSnapshot{}, err
 	}
 	if snap.permissions, err = r.ListPermissions(ctx, appCode, true); err != nil {
@@ -142,12 +147,11 @@ func buildExportAppConfig(snap appConfigSnapshot) (AppConfig, error) {
 	}
 
 	if len(snap.subjectTypes) > 0 {
-		sortedST := slices.Clone(snap.subjectTypes)
-		slices.SortFunc(sortedST, func(a, b SubjectType) int {
+		slices.SortFunc(snap.subjectTypes, func(a, b SubjectType) int {
 			return cmp.Compare(a.SubjectType, b.SubjectType)
 		})
-		cfg.SubjectTypes = make([]SubjectTypeInput, len(sortedST))
-		for i, st := range sortedST {
+		cfg.SubjectTypes = make([]SubjectTypeInput, len(snap.subjectTypes))
+		for i, st := range snap.subjectTypes {
 			cfg.SubjectTypes[i] = SubjectTypeInput{
 				SubjectType: st.SubjectType,
 				Contributor: st.Contributor,
@@ -156,12 +160,11 @@ func buildExportAppConfig(snap appConfigSnapshot) (AppConfig, error) {
 	}
 
 	if len(snap.dataRules) > 0 {
-		sortedRules := slices.Clone(snap.dataRules)
-		slices.SortFunc(sortedRules, func(a, b DataRule) int {
+		slices.SortFunc(snap.dataRules, func(a, b DataRule) int {
 			return cmp.Compare(a.RuleCode, b.RuleCode)
 		})
-		cfg.DataRules = make([]DataRuleConfig, len(sortedRules))
-		for i, dr := range sortedRules {
+		cfg.DataRules = make([]DataRuleConfig, len(snap.dataRules))
+		for i, dr := range snap.dataRules {
 			cfg.DataRules[i] = DataRuleConfig{
 				RuleCode:       dr.RuleCode,
 				RuleName:       dr.RuleName,
@@ -170,6 +173,21 @@ func buildExportAppConfig(snap appConfigSnapshot) (AppConfig, error) {
 				Expression:     dr.Expression,
 				Description:    dr.Description,
 				Status:         exportStatus(dr.Status),
+			}
+		}
+	}
+
+	if len(snap.permissionGroups) > 0 {
+		slices.SortFunc(snap.permissionGroups, func(a, b PermissionGroup) int {
+			return cmp.Or(cmp.Compare(a.SortOrder, b.SortOrder), cmp.Compare(a.GroupCode, b.GroupCode))
+		})
+		cfg.PermissionGroups = make([]PermissionGroupConfig, len(snap.permissionGroups))
+		for i, g := range snap.permissionGroups {
+			cfg.PermissionGroups[i] = PermissionGroupConfig{
+				GroupCode:   g.GroupCode,
+				GroupName:   g.GroupName,
+				Description: g.Description,
+				SortOrder:   g.SortOrder,
 			}
 		}
 	}
@@ -268,13 +286,11 @@ func buildExportPermissions(
 	if len(permissions) == 0 {
 		return nil, nil
 	}
-	sortedPerms := slices.Clone(permissions)
-	slices.SortFunc(sortedPerms, func(a, b Permission) int {
+	slices.SortFunc(permissions, func(a, b Permission) int {
 		return cmp.Or(cmp.Compare(a.SortOrder, b.SortOrder), cmp.Compare(a.PermissionCode, b.PermissionCode))
 	})
 
-	sortedRes := slices.Clone(resources)
-	slices.SortFunc(sortedRes, func(a, b Resource) int {
+	slices.SortFunc(resources, func(a, b Resource) int {
 		return cmp.Or(
 			cmp.Compare(a.PermissionCode, b.PermissionCode),
 			cmp.Compare(a.ResourceType, b.ResourceType),
@@ -283,13 +299,13 @@ func buildExportPermissions(
 	})
 
 	resByPerm := make(map[string][]ResourceConfig)
-	for _, r := range sortedRes {
+	for _, r := range resources {
 		var meta ResourceMetaJSON
 		if trimmed := bytes.TrimSpace(r.MetaInfo); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			if !utf8.Valid(trimmed) || !json.Valid(trimmed) {
 				return nil, fmt.Errorf("%w: resource %s %q meta_info: invalid JSON", ErrInvalid, r.ResourceType, r.ResourceKey)
 			}
-			meta = append(ResourceMetaJSON(nil), trimmed...)
+			meta = ResourceMetaJSON(trimmed)
 		}
 		resByPerm[r.PermissionCode] = append(resByPerm[r.PermissionCode], ResourceConfig{
 			Type:        r.ResourceType,
@@ -306,36 +322,43 @@ func buildExportPermissions(
 		func(l PermissionDataRule) string { return l.RuleCode },
 	)
 
-	return buildExportTree(
-		sortedPerms,
-		func(p Permission) string { return p.PermissionCode },
-		func(p Permission) string { return p.ParentCode },
-		func(p Permission, children []PermissionConfig) PermissionConfig {
-			return PermissionConfig{
-				PermissionCode: p.PermissionCode,
-				PermissionName: p.PermissionName,
-				Description:    p.Description,
-				SortOrder:      p.SortOrder,
-				Status:         exportStatus(p.Status),
-				Resources:      resByPerm[p.PermissionCode],
-				DataRules:      rulesByPerm[p.PermissionCode],
-				Children:       children,
-			}
-		},
-	), nil
+	definedPerms := make(setz.Set[string], len(permissions))
+	for _, p := range permissions {
+		definedPerms.Add(p.PermissionCode)
+	}
+
+	result := make([]PermissionConfig, len(permissions))
+	for i, p := range permissions {
+		// 单条写/删权限 API 不清理其他权限中的悬空 depends_on；导出时剔除已不存在的依赖编码，
+		// 确保导出的 AppConfig 可直接传入 ImportConfig 幂等重导（已存在的禁用权限依赖保留）。
+		deps := filterDependsOn(p.DependsOn, func(dep string) bool {
+			return dep != p.PermissionCode && definedPerms.Has(dep)
+		})
+		result[i] = PermissionConfig{
+			PermissionCode: p.PermissionCode,
+			PermissionName: p.PermissionName,
+			Description:    p.Description,
+			GroupCode:      p.GroupCode,
+			DependsOn:      deps,
+			SortOrder:      p.SortOrder,
+			Status:         exportStatus(p.Status),
+			Resources:      resByPerm[p.PermissionCode],
+			DataRules:      rulesByPerm[p.PermissionCode],
+		}
+	}
+	return result, nil
 }
 
 func buildExportMenus(menus []Menu, menuPermissions []MenuPermission) ([]MenuConfig, error) {
 	if len(menus) == 0 {
 		return nil, nil
 	}
-	sortedMenus := slices.Clone(menus)
-	slices.SortFunc(sortedMenus, func(a, b Menu) int {
+	slices.SortFunc(menus, func(a, b Menu) int {
 		return cmp.Or(cmp.Compare(a.SortOrder, b.SortOrder), cmp.Compare(a.MenuCode, b.MenuCode))
 	})
 
-	metaByCode := make(map[string]MenuMetaJSON, len(sortedMenus))
-	for _, m := range sortedMenus {
+	metaByCode := make(map[string]MenuMetaJSON, len(menus))
+	for _, m := range menus {
 		if trimmed := bytes.TrimSpace(m.Meta); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			if !utf8.Valid(trimmed) || !json.Valid(trimmed) {
 				return nil, fmt.Errorf("%w: menu %s meta: invalid JSON", ErrInvalid, m.MenuCode)
@@ -343,7 +366,7 @@ func buildExportMenus(menus []Menu, menuPermissions []MenuPermission) ([]MenuCon
 			if trimmed[0] != '{' {
 				return nil, fmt.Errorf("%w: menu %s meta must be a JSON object", ErrInvalid, m.MenuCode)
 			}
-			metaByCode[m.MenuCode] = append(MenuMetaJSON(nil), trimmed...)
+			metaByCode[m.MenuCode] = MenuMetaJSON(trimmed)
 		}
 	}
 
@@ -354,7 +377,7 @@ func buildExportMenus(menus []Menu, menuPermissions []MenuPermission) ([]MenuCon
 	)
 
 	return buildExportTree(
-		sortedMenus,
+		menus,
 		func(m Menu) string { return m.MenuCode },
 		func(m Menu) string { return m.ParentCode },
 		func(m Menu, children []MenuConfig) MenuConfig {

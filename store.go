@@ -31,7 +31,8 @@ type newPermission struct {
 	PermissionCode string
 	PermissionName string
 	Description    string
-	ParentCode     string
+	GroupCode      string
+	DependsOn      []string
 	SortOrder      int
 	Status         Status
 	PermUID        uint64
@@ -84,13 +85,15 @@ type storeReader interface {
 	HasRoleUsers(ctx context.Context, appCode, roleCode string) (bool, error)
 	CountRoleUsers(ctx context.Context, appCode string, roleCodes []string) (map[string]int64, error)
 
+	GetPermissionGroup(ctx context.Context, appCode, groupCode string) (PermissionGroup, error)
+	ListPermissionGroups(ctx context.Context, appCode string) ([]PermissionGroup, error)
+	ListExistingPermissionGroupCodes(ctx context.Context, appCode string, groupCodes []string) (map[string]bool, error)
+
 	GetPermission(ctx context.Context, appCode, permCode string) (Permission, error)
 	ListPermissions(ctx context.Context, appCode string, includeDisabled bool) ([]Permission, error)
 	ListPermissionsRuntime(ctx context.Context, appCode string) ([]permissionRuntime, error)
 	ListExistingPermissionCodes(ctx context.Context, appCode string, permCodes []string) (map[string]bool, error)
 	ListPermissionUIDsByCodes(ctx context.Context, appCode string, permCodes []string) (map[string]uint64, error)
-	HasChildPermissions(ctx context.Context, appCode, permCode string) (bool, error)
-	ListPermissionParents(ctx context.Context, appCode string) (map[string]string, error)
 
 	GetResource(ctx context.Context, appCode string, key ResourceKey) (Resource, error)
 	ListResources(ctx context.Context, appCode string, filter ResourceFilter) ([]Resource, error)
@@ -149,10 +152,14 @@ type storeTx interface {
 	UpdateRoleStatus(ctx context.Context, appCode, roleCode string, status Status) error
 	DeleteRoleCascade(ctx context.Context, appCode, roleCode string) error
 
+	CreatePermissionGroup(ctx context.Context, appCode string, input CreatePermissionGroupInput) error
+	UpdatePermissionGroup(ctx context.Context, appCode string, input UpdatePermissionGroupInput) error
+	UpsertPermissionGroups(ctx context.Context, appCode string, inputs []CreatePermissionGroupInput) error
+	DeletePermissionGroups(ctx context.Context, appCode string, groupCodes []string) error
+
 	CreatePermissions(ctx context.Context, perms []newPermission) error
 	UpdatePermission(ctx context.Context, appCode string, input UpdatePermissionInput) error
 	UpdatePermissions(ctx context.Context, appCode string, inputs []UpdatePermissionInput) error
-	MovePermission(ctx context.Context, appCode, permCode, parentCode string, sortOrder int) error
 	UpdatePermissionStatus(ctx context.Context, appCode, permCode string, status Status) error
 	DeletePermissionsCascade(ctx context.Context, appCode string, permCodes []string) error
 

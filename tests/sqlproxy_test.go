@@ -200,7 +200,7 @@ func (p *sqlProxy) interceptQuery(ctx context.Context, query string, named []dri
 		oneShot = p.onListPermissionsRun
 		p.onListPermissionsRun = nil
 		p.mu.Unlock()
-	case strings.Contains(query, "SELECT app_code, permission_code, permission_name, description, parent_code, sort_order, status, created_at, updated_at FROM auth_permission WHERE app_code = ? AND permission_code = ?"):
+	case strings.Contains(query, "SELECT app_code, permission_code, permission_name, description, group_code, depends_on, sort_order, status, created_at, updated_at FROM auth_permission WHERE app_code = ? AND permission_code = ?"):
 		p.recordEvent("GetPermission")
 	case strings.Contains(query, "SELECT app_code, permission_code, resource_type, resource_key, description, meta_info, status, created_at, updated_at FROM auth_permission_resource WHERE app_code = ? AND permission_code = ? AND resource_type = ? AND resource_key = ?"):
 		p.recordEvent("GetResource")

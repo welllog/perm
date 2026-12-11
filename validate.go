@@ -72,7 +72,7 @@ func normalizeName(val *string, maxLen int) bool {
 		return false
 	}
 	trimmed := strings.TrimSpace(*val)
-	if !validateName(trimmed, maxLen) {
+	if trimmed == "" || len(trimmed) > maxLen || hasControlChar(trimmed) {
 		return false
 	}
 	*val = trimmed

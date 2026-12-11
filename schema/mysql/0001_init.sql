@@ -28,13 +28,27 @@ CREATE TABLE IF NOT EXISTS auth_subject_type (
     CONSTRAINT uk_subject_type UNIQUE (app_code, subject_type)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='主体类型配置表';
 
+CREATE TABLE IF NOT EXISTS auth_permission_group (
+    id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    app_code    VARCHAR(64)  NOT NULL,
+    group_code  VARCHAR(64)  NOT NULL,
+    group_name  VARCHAR(128) NOT NULL,
+    description VARCHAR(512) NOT NULL DEFAULT '',
+    sort_order  INT          NOT NULL DEFAULT 0,
+    created_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    CONSTRAINT uk_permission_group UNIQUE (app_code, group_code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='功能权限分组表';
+
 CREATE TABLE IF NOT EXISTS auth_permission (
     id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     app_code        VARCHAR(64)  NOT NULL,
     permission_code VARCHAR(64)  NOT NULL,
     permission_name VARCHAR(128) NOT NULL,
     description     VARCHAR(512) NOT NULL DEFAULT '',
-    parent_code     VARCHAR(64)  NOT NULL DEFAULT '',
+    group_code      VARCHAR(64)  NOT NULL DEFAULT '',
+    depends_on      TEXT         NULL,
     sort_order      INT          NOT NULL DEFAULT 0,
     status          VARCHAR(32)  NOT NULL DEFAULT 'enabled',
     perm_uid        BIGINT       NOT NULL,
@@ -42,8 +56,7 @@ CREATE TABLE IF NOT EXISTS auth_permission (
     updated_at      DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
     CONSTRAINT uk_permission UNIQUE (app_code, permission_code),
-    CONSTRAINT uk_perm_uid UNIQUE (app_code, perm_uid),
-    KEY ix_permission_parent (app_code, parent_code)
+    CONSTRAINT uk_perm_uid UNIQUE (app_code, perm_uid)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='功能权限表';
 
 CREATE TABLE IF NOT EXISTS auth_permission_resource (

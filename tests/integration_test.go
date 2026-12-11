@@ -28,7 +28,7 @@ func TestAuthorization(t *testing.T) {
 			}
 			f := newFixture(t, cache)
 			f.permission(t, "orders", "")
-			f.permission(t, "orders:view", "orders")
+			f.permission(t, "orders:view", "")
 			f.role(t, "manager")
 			f.grant(t, perm.Role("manager"), "orders:view", perm.Allow)
 			require.NoError(t, f.a.SetUserRoles(ctx, "shop", "5", []string{"manager"}))
@@ -283,8 +283,8 @@ func TestColonRoutes(t *testing.T) {
 func TestMenuDerivationAndPublicMenus(t *testing.T) {
 	f := newFixture(t, newCache())
 	f.permission(t, "orders", "")
-	f.permission(t, "orders:view", "orders")
-	f.permission(t, "orders:refund", "orders")
+	f.permission(t, "orders:view", "")
+	f.permission(t, "orders:refund", "")
 
 	err := f.a.CreateResource(ctx, "shop", perm.CreateResourceInput{
 		PermissionCode: "orders:view",
@@ -444,16 +444,14 @@ func TestMenuOrderAndListMenuPermissions(t *testing.T) {
 func TestDeletionAndUIDs(t *testing.T) {
 	f := newFixture(t, newCache())
 	f.permission(t, "root", "")
-	f.permission(t, "leaf", "root")
+	f.permission(t, "leaf", "")
 	f.role(t, "r")
 	f.grant(t, perm.Role("r"), "leaf", perm.Allow)
 	require.NoError(t, f.a.SetUserRoles(ctx, "shop", "5", []string{"r"}))
 	require.ErrorIs(t, f.a.DeleteRole(ctx, "shop", "r", perm.DeleteOptions{}), perm.ErrProtected)
-	require.ErrorIs(t, f.a.DeletePermission(ctx, "shop", "root", perm.DeleteOptions{}), perm.ErrProtected)
-	require.ErrorIs(t, f.a.MovePermission(ctx, "shop", "root", "leaf", 0), perm.ErrInvalid)
 
 	beforePerms := f.permUIDs(t, "shop")
-	require.NoError(t, f.a.DeletePermission(ctx, "shop", "root", perm.DeleteOptions{Force: true}))
+	require.NoError(t, f.a.DeletePermission(ctx, "shop", "leaf"))
 
 	grants, err := f.a.GetPermissionGrants(ctx, "shop", perm.Role("r"), true)
 	require.NoError(t, err)
@@ -461,7 +459,7 @@ func TestDeletionAndUIDs(t *testing.T) {
 
 	f.permission(t, "new", "")
 	afterPerms := f.permUIDs(t, "shop")
-	require.Len(t, afterPerms, 1)
+	require.Len(t, afterPerms, 2)
 	require.Greater(t, afterPerms["new"], beforePerms["leaf"])
 
 	require.NoError(t, f.a.DeleteRole(ctx, "shop", "r", perm.DeleteOptions{Force: true}))
@@ -627,7 +625,7 @@ func TestAppIsolationAndRollback(t *testing.T) {
 	before := f.appRuntime(t, "shop")
 	err = f.a.CreatePermissions(ctx, "shop", []perm.CreatePermissionInput{
 		{PermissionCode: "q", PermissionName: "q"},
-		{PermissionCode: "bad", PermissionName: "bad", ParentCode: "missing"},
+		{PermissionCode: "bad", PermissionName: "bad", GroupCode: "missing"},
 	})
 	require.ErrorIs(t, err, perm.ErrNotFound)
 
@@ -642,7 +640,6 @@ func TestAppIsolationAndRollback(t *testing.T) {
 
 func TestNonRuntimeMetadataEditsDoNotBumpRevision(t *testing.T) {
 	f := newFixture(t, newCache())
-	f.permission(t, "group", "")
 	f.permission(t, "orders:view", "")
 	f.role(t, "manager")
 	f.grant(t, perm.Role("manager"), "orders:view", perm.Allow)
@@ -654,6 +651,8 @@ func TestNonRuntimeMetadataEditsDoNotBumpRevision(t *testing.T) {
 
 	revBefore := f.appRevision(t, "shop")
 
+	require.NoError(t, f.a.CreatePermissionGroup(ctx, "shop", perm.CreatePermissionGroupInput{GroupCode: "grp_order", GroupName: "订单分组", SortOrder: 1}))
+	require.NoError(t, f.a.UpdatePermissionGroup(ctx, "shop", perm.UpdatePermissionGroupInput{GroupCode: "grp_order", GroupName: "订单分组2", SortOrder: 2}))
 	require.NoError(t, f.a.UpdateApp(ctx, "shop", perm.UpdateAppInput{AppName: "新商城名", Status: perm.Enabled}))
 	require.NoError(t, f.a.CreateRole(ctx, "shop", perm.CreateRoleInput{RoleCode: "disabled_role", RoleName: "禁用", Status: perm.Disabled}))
 	require.NoError(t, f.a.UpdateRole(ctx, "shop", perm.UpdateRoleInput{RoleCode: "manager", RoleName: "高级店长", Description: "desc", Status: perm.Enabled}))
@@ -661,11 +660,12 @@ func TestNonRuntimeMetadataEditsDoNotBumpRevision(t *testing.T) {
 		PermissionCode: "orders:view",
 		PermissionName: "查看订单新名",
 		Description:    "new desc",
-		ParentCode:     "group",
+		GroupCode:      "grp_order",
+		DependsOn:      []string{"orders:base"},
 		SortOrder:      10,
 		Status:         perm.Enabled,
 	}))
-	require.NoError(t, f.a.MovePermission(ctx, "shop", "orders:view", "", 20))
+	require.NoError(t, f.a.DeletePermissionGroup(ctx, "shop", "grp_order"))
 
 	revAfter := f.appRevision(t, "shop")
 	require.Equal(t, revBefore, revAfter)
@@ -1118,12 +1118,12 @@ func (f *fixture) permUIDs(t testing.TB, appCode string) map[string]uint64 {
 	return out
 }
 
-func (f *fixture) permission(t testing.TB, code, parent string) {
+func (f *fixture) permission(t testing.TB, code, groupCode string) {
 	t.Helper()
 	require.NoError(t, f.a.CreatePermission(ctx, "shop", perm.CreatePermissionInput{
 		PermissionCode: code,
 		PermissionName: code,
-		ParentCode:     parent,
+		GroupCode:      groupCode,
 	}))
 }
 

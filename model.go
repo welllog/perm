@@ -11,6 +11,9 @@ const MaxResourceMetaBytes = 32 << 10
 // MaxDataRuleExpressionBytes 限制单个数据规则 Expression 的最大字节数（32 KiB）。
 const MaxDataRuleExpressionBytes = 32 << 10
 
+// MaxPermissionDependsOn 限制单个功能权限 DependsOn 列表的最大条目数。
+const MaxPermissionDependsOn = 32
+
 // App 表示应用领域模型。
 type App struct {
 	AppCode   string    `json:"app_code"`
@@ -86,13 +89,41 @@ type UpdateRoleInput struct {
 	Status      Status
 }
 
+// PermissionGroup 表示功能权限分组领域模型，仅用于管理端两级分组视图展示。
+type PermissionGroup struct {
+	AppCode     string    `json:"app_code"`
+	GroupCode   string    `json:"group_code"`
+	GroupName   string    `json:"group_name"`
+	Description string    `json:"description"`
+	SortOrder   int       `json:"sort_order"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// CreatePermissionGroupInput 定义创建权限分组的入参。
+type CreatePermissionGroupInput struct {
+	GroupCode   string
+	GroupName   string
+	Description string
+	SortOrder   int
+}
+
+// UpdatePermissionGroupInput 定义更新权限分组的入参。
+type UpdatePermissionGroupInput struct {
+	GroupCode   string
+	GroupName   string
+	Description string
+	SortOrder   int
+}
+
 // Permission 表示功能权限领域模型。
 type Permission struct {
 	AppCode        string    `json:"app_code"`
 	PermissionCode string    `json:"permission_code"`
 	PermissionName string    `json:"permission_name"`
 	Description    string    `json:"description"`
-	ParentCode     string    `json:"parent_code"`
+	GroupCode      string    `json:"group_code"`
+	DependsOn      []string  `json:"depends_on,omitempty"`
 	SortOrder      int       `json:"sort_order"`
 	Status         Status    `json:"status"`
 	CreatedAt      time.Time `json:"created_at"`
@@ -104,17 +135,20 @@ type CreatePermissionInput struct {
 	PermissionCode string
 	PermissionName string
 	Description    string
-	ParentCode     string
+	GroupCode      string
+	DependsOn      []string
 	SortOrder      int
 	Status         Status
 }
 
-// UpdatePermissionInput 定义更新功能权限的入参。
+// UpdatePermissionInput 定义更新功能权限的入参；除空 Status 保持原状态不变外，其余字段均为全量覆盖，
+// 调用前请保留现有 GroupCode 与 DependsOn，传入空值将清空对应配置。
 type UpdatePermissionInput struct {
 	PermissionCode string
 	PermissionName string
 	Description    string
-	ParentCode     string
+	GroupCode      string
+	DependsOn      []string
 	SortOrder      int
 	Status         Status
 }
@@ -182,6 +216,24 @@ type ResourceFilter struct {
 type Grant struct {
 	PermissionCode string `json:"permission_code"`
 	Effect         Effect `json:"effect"`
+}
+
+// AllowGrants 将权限编码列表转换为全 ALLOW 授权条目切片。
+func AllowGrants(permCodes ...string) []Grant {
+	grants := make([]Grant, len(permCodes))
+	for i, code := range permCodes {
+		grants[i] = Grant{PermissionCode: code, Effect: Allow}
+	}
+	return grants
+}
+
+// DenyGrants 将权限编码列表转换为全 DENY 授权条目切片。
+func DenyGrants(permCodes ...string) []Grant {
+	grants := make([]Grant, len(permCodes))
+	for i, code := range permCodes {
+		grants[i] = Grant{PermissionCode: code, Effect: Deny}
+	}
+	return grants
 }
 
 // DataRule 表示数据权限规则领域模型。
@@ -308,10 +360,36 @@ type TypedMenuNode[M any] struct {
 	Children  []*TypedMenuNode[M] `json:"children,omitempty"`
 }
 
-// PermissionNode 表示管理端返回的树形权限节点。
-type PermissionNode struct {
-	Permission
-	Children []*PermissionNode `json:"children,omitempty"`
+// PermissionGroupView 表示管理端两级权限分组视图中的单个分组节点（仅包含启用权限，且权限的 DependsOn 已过滤非启用/不存在编码）；
+// GroupCode 为空字符串表示未分组的权限集合。
+type PermissionGroupView struct {
+	GroupCode   string       `json:"group_code"`
+	GroupName   string       `json:"group_name"`
+	Description string       `json:"description,omitempty"`
+	SortOrder   int          `json:"sort_order"`
+	Permissions []Permission `json:"permissions"`
+}
+
+// MenuPermissionNodeType 表示管理端多级菜单权限树的节点类型。
+type MenuPermissionNodeType string
+
+const (
+	MenuPermissionNodeMenu       MenuPermissionNodeType = "menu"
+	MenuPermissionNodePermission MenuPermissionNodeType = "permission"
+)
+
+// MenuPermissionNode 表示管理端多级菜单权限树的节点；
+// Key 为树内全局唯一标识（菜单节点为 "menu/<menu_code>"，菜单下权限节点为 "perm/<escaped_menu_code>/<permission_code>"，
+// 其中 menu_code 中的 "%" 与 "/" 分别转义为 "%25" 与 "%2F"，一级未关联菜单的权限节点为 "perm//<permission_code>"）；
+// Code 始终保留原始 menu_code 或 permission_code，同一权限关联多个菜单时会以不同 Key、相同 Code 出现多次。
+type MenuPermissionNode struct {
+	Key         string                 `json:"key"`
+	Type        MenuPermissionNodeType `json:"type"`
+	Code        string                 `json:"code"`
+	Name        string                 `json:"name"`
+	Description string                 `json:"description,omitempty"`
+	DependsOn   []string               `json:"depends_on,omitempty"`
+	Children    []*MenuPermissionNode  `json:"children,omitempty"`
 }
 
 // DataScopeGrant 表示主体在某数据规则下直接配置的数据范围；All 为 true 时表示全量权限且 IDs 为空。
@@ -392,6 +470,7 @@ type DeleteOptions struct {
 // 默认（AllowDelete=false）下，若导入会导致删除存量顶级定义（权限、数据规则、菜单、主体类型）
 // 或 FIELD 资源（防止级联清空关联字段授权），则直接返回 ErrProtected 并回滚事务；
 // 设为 true 时放行上述对象的级联删除（同步清理关联授权表）。
+// permission_groups 仅用于管理端展示，导入时移除未使用的分组不受 AllowDelete 阻塞且不递增 revision；
 // 对象内部的属性变更（API/BUTTON 资源、权限-规则绑定、菜单-权限关联）始终按配置全量同步。
 type ImportOptions struct {
 	AllowDelete bool

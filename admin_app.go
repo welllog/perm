@@ -22,7 +22,7 @@ func (a *Admin) CreateApp(ctx context.Context, input CreateAppInput) error {
 
 // UpdateApp 更新应用名称和状态；Status 为空时保持原状态不变，仅在 Status 实际变化时才递增元数据版本。
 func (a *Admin) UpdateApp(ctx context.Context, appCode string, input UpdateAppInput) error {
-	if err := validateUpdateApp(appCode, &input); err != nil {
+	if err := validateUpdateApp(&input); err != nil {
 		return err
 	}
 	return a.writeTx(ctx, appCode, func(tx storeTx) (uint64, []string, error) {
@@ -67,7 +67,7 @@ func (a *Admin) SetAppStatus(ctx context.Context, appCode string, status Status)
 	})
 }
 
-// DeleteApp 删除应用；默认存在任一角色、权限、菜单、数据规则、主体配置或授权时返回 ErrProtected；
+// DeleteApp 删除应用；默认存在任一角色、权限分组、权限、菜单、数据规则、主体配置或授权时返回 ErrProtected；
 // Force 为 true 时原子级联清理全部关联表数据，并失效本机 L1 与分布式 L2 缓存。
 // 注意：Force 删除面向中小规模应用；若存在大规模在线流量，建议先 SetAppStatus(Disabled) 立即阻断访问；
 // 若后续计划复用同一 appCode 重建应用，请先确保完成 *CacheSyncError 补偿且等待超过 LocalCacheTTL。
@@ -225,10 +225,7 @@ func validateCreateApp(input *CreateAppInput) error {
 	return defaultStatus(&input.Status)
 }
 
-func validateUpdateApp(appCode string, input *UpdateAppInput) error {
-	if !validateAppCode(appCode) {
-		return fmt.Errorf("%w: app_code", ErrInvalid)
-	}
+func validateUpdateApp(input *UpdateAppInput) error {
 	if !normalizeName(&input.AppName, 128) {
 		return fmt.Errorf("%w: app_name", ErrInvalid)
 	}

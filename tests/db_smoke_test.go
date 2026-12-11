@@ -163,6 +163,54 @@ func runDialectSmoke(t *testing.T, db *sql.DB, dialect perm.Dialect, appPrefix s
 	require.NoError(t, err)
 	require.Empty(t, deptGrants)
 
+	// 覆盖权限分组、视图、纯 ALLOW 接口以及批量 CASE WHEN 更新 depends_on（含非空与 NULL）
+	require.NoError(t, a.CreatePermissionGroup(ctx, perm.CreatePermissionGroupInput{
+		GroupCode: "g_smoke",
+		GroupName: "冒烟分组",
+		SortOrder: 1,
+	}))
+	require.NoError(t, a.UpdatePermission(ctx, perm.UpdatePermissionInput{
+		PermissionCode: "p_01",
+		PermissionName: "Perm 1",
+		GroupCode:      "g_smoke",
+		DependsOn:      []string{"p_00"},
+	}))
+	require.NoError(t, a.CreateMenu(ctx, perm.CreateMenuInput{
+		MenuCode: "m_smoke",
+		MenuName: "冒烟菜单",
+	}))
+	require.NoError(t, a.SetMenuPermissions(ctx, "m_smoke", []string{"p_00", "p_01"}))
+	groupView, err := a.GetPermissionGroupView(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, groupView)
+	menuPermTree, err := a.GetMenuPermissionTree(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, menuPermTree)
+
+	require.NoError(t, a.SetAllowPermissions(ctx, perm.Role("mgr"), []string{"p_00", "p_01", "p_00"}))
+	allowCodes, err := a.GetAllowPermissions(ctx, perm.Role("mgr"), false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"p_00", "p_01"}, allowCodes)
+
+	exported, err := a.ExportConfig(ctx)
+	require.NoError(t, err)
+	for i := range exported.Permissions {
+		switch exported.Permissions[i].PermissionCode {
+		case "p_01":
+			exported.Permissions[i].DependsOn = nil // 触发 CASE WHEN ... THEN NULL
+		case "p_02":
+			exported.Permissions[i].GroupCode = "g_smoke"
+			exported.Permissions[i].DependsOn = []string{"p_00"} // 触发 CASE WHEN ... THEN ?
+		}
+	}
+	require.NoError(t, a.ImportConfig(ctx, exported, perm.ImportOptions{}))
+	p01, err := a.GetPermission(ctx, "p_01")
+	require.NoError(t, err)
+	require.Empty(t, p01.DependsOn)
+	p02, err := a.GetPermission(ctx, "p_02")
+	require.NoError(t, err)
+	require.Equal(t, []string{"p_00"}, p02.DependsOn)
+
 	require.ErrorIs(t, a.Delete(ctx, perm.DeleteOptions{}), perm.ErrProtected)
 	require.NoError(t, a.Delete(ctx, perm.DeleteOptions{Force: true}))
 	_, err = a.Get(ctx)

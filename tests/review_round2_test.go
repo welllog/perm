@@ -608,7 +608,6 @@ func TestRound3ReviewFixes(t *testing.T) {
 	require.NoError(t, noCacheClient.Admin().DeleteApp(ctx, "race_app", perm.DeleteOptions{Force: true}))
 
 	f.permission(t, "orders:view", "")
-	f.permission(t, "orders:child", "orders:view")
 	f.resource(t, "orders:view", perm.API, "GET /orders/{id}", "")
 	f.rule(t, "stores", perm.In)
 	f.rule(t, "global_tenants", perm.In)
@@ -681,8 +680,10 @@ func TestRound3ReviewFixes(t *testing.T) {
 	require.NoError(t, f.a.SetAppStatus(ctx, "shop", perm.Enabled))
 
 	f.role(t, "dup_role")
+	f.menu(t, "m_parent", "")
+	f.menu(t, "m_child", "m_parent")
 	f.proxy.resetCounts()
-	require.ErrorIs(t, f.a.DeletePermission(ctx, "shop", "orders:view", perm.DeleteOptions{}), perm.ErrProtected)
+	require.ErrorIs(t, f.a.DeleteMenu(ctx, "shop", "m_parent", perm.DeleteOptions{}), perm.ErrProtected)
 	require.ErrorIs(t, f.a.CreateRole(ctx, "shop", perm.CreateRoleInput{RoleCode: "dup_role", RoleName: "重名"}), perm.ErrAlreadyExists)
 	require.Zero(t, f.proxy.bumpRevisionCalls.Load())
 }

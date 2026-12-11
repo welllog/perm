@@ -16,7 +16,7 @@
     - `perm.Qualified`（默认主体语义，内置 `USER` 与 `ROLE` 均属此类）：可独立参与功能权限（`ALLOW`/`DENY`）授予，并在持有对应权限或作为贡献主体时参与数据范围与字段策略。
     - `perm.Principal`（上下文身份/属性主体，如部门、租户、区域）：不参与功能权限位图授予，但在每次数据范围评估与字段权限评估中始终作为贡献主体生效。将已有主体类型切换为 `perm.Principal`（通过 `SetSubjectType` 或 `ImportConfig` / `ImportYAML` / `ImportJSON`）时会自动清理该类型下的存量功能授权并失效对应 `gr:` 缓存，同时保留数据范围与字段授权，并继续允许幂等撤销（`RemovePermissionGrants` 或空 `SetPermissionGrants`）。
 - **功能权限与多端决策**
-  - 支持树形权限结构、`ALLOW` / `DENY` 授权效果（`DENY` 优先）。
+  - 采用扁平功能权限模型，支持可选的权限分组（`group_code` + `auth_permission_group`）与依赖元数据（`depends_on`，纯前端展示元数据）、`ALLOW` / `DENY` 授权效果（`DENY` 优先），以及纯 `ALLOW` 场景简化授权接口（`SetAllowPermissions` / `AddAllowPermissions` / `GetAllowPermissions` / `AllowGrants` / `DenyGrants`）；管理端提供两级分组视图（`GetPermissionGroupView`）与多级菜单权限树视图（`GetMenuPermissionTree`）。
   - 同一权限可挂载多种附属资源：`API`（自动识别 `/orders/{id}` 与 `/orders/:id`、`/files/{path...}` 与 `/files/*path` 两种路由风格，同应用内禁止混用；允许省略 HTTP Method；尾斜杠一律精准匹配且禁止手写 `{$}`；运行时 `CheckAPI` / `AuthorizeAPI` 的 `path` 须传入 `r.URL.EscapedPath()`）、`BUTTON` 与 `FIELD`。
 - **请求级快照 `Session` 与高频无锁并发复用**
   - 通过 `Session` 在单次请求生命周期内对齐应用 `revision` 并生成不可变授权快照；互斥锁仅在获取/构建快照瞬间持有，后续 `DataScopes`、`FieldAccess`、`CheckDataBatch` 等数据库查询期间完全释放锁，支持同请求内多协程并发求值。
@@ -182,20 +182,18 @@ err = admin.CreateDataRule(ctx, perm.CreateDataRuleInput{
 err = admin.SetPermissionDataRules(ctx, "orders:view", []string{"stores"})
 
 // 4. 为用户分配角色、授予功能权限、数据范围与字段级权限
-// （Admin / AppAdmin 亦提供 GetRole、GetPermission、GetResource、GetMenu、GetDataRule 等单对象精确读取接口）
+// （Admin / AppAdmin 亦提供 GetRole、GetPermissionGroup、GetPermission、GetResource、GetMenu、GetDataRule 单对象精确读取，
+// 以及 GetPermissionGroupView 两级分组视图、GetMenuPermissionTree 多级菜单权限树视图）
 err = admin.SetUserRoles(ctx, "u1", []string{"auditor"})
-err = admin.AddPermissionGrants(ctx, perm.Role("auditor"), []perm.Grant{
-	{PermissionCode: "orders:view", Effect: perm.Allow},
-})
+// 纯 ALLOW 场景可直接使用 SetAllowPermissions / AddAllowPermissions / GetAllowPermissions
+err = admin.AddAllowPermissions(ctx, perm.Role("auditor"), []string{"orders:view"})
 err = admin.SetDataScopes(ctx, perm.Role("auditor"), "stores", perm.DataScopeIDs("s1", "s2"))
 err = admin.SetFieldGrants(ctx, perm.Role("auditor"), "orders:view", perm.FieldAccess{
 	"buyer_phone": perm.Mask,
 })
 
-// 如对同一主体或用户授予 DENY，DENY 将覆盖 ALLOW；也可通过 RemovePermissionGrants 精确回收
-err = admin.AddPermissionGrants(ctx, perm.User("u1"), []perm.Grant{
-	{PermissionCode: "orders:export", Effect: perm.Deny},
-})
+// 如对同一主体或用户授予 DENY，DENY 将覆盖 ALLOW（亦可用 perm.DenyGrants(...) 构造）；也可通过 RemovePermissionGrants 精确回收
+err = admin.AddPermissionGrants(ctx, perm.User("u1"), perm.DenyGrants("orders:export"))
 ```
 
 ### 4. 运行时鉴权（推荐请求级 `Session`）
@@ -316,7 +314,7 @@ if err != nil {
 
 支持在一致性只读快照事务（MySQL/Postgres `REPEATABLE READ` 只读事务、SQLite 只读事务）中导出应用的静态声明式配置结构体 `AppConfig`（以及 YAML / JSON 文本），或通过 `ImportConfig` / `ImportYAML` / `ImportJSON` 在单个事务中幂等全量同步至数据库：
 
-- **包含范围**：`app`、`subject_types`、`data_rules`、`permissions`（含树形 `children`、`resources` 及 `data_rules` 绑定）、`menus`（含树形 `children` 及 `permissions` 关联）。
+- **包含范围**：`app`、`subject_types`、`data_rules`、`permission_groups`、`permissions`（扁平列表，含可选 `group_code`、`depends_on`、`resources` 及 `data_rules` 绑定）、`menus`（含树形 `children` 及 `permissions` 关联）。
 - **不包含范围**：角色与动态主体授权（如 `SetUserRoles`、`SetPermissionGrants`、`AddPermissionGrants`、`SetDataScopes`、`SetFieldGrants`）由运行时或管理接口维护；重导已有权限时原地更新并保留 `perm_uid` 与存量授权。
 
 ### 完整 YAML 示例
@@ -351,40 +349,45 @@ data_rules:
     description: 交由业务侧解析的多行条件表达式
     status: disabled         # 临时停用但保留存量定义与授权
 
-permissions:
-  - permission_code: orders
-    permission_name: 订单管理
-    description: 订单模块顶级分组
+permission_groups:
+  - group_code: orders
+    group_name: 订单管理
+    description: 订单模块分组
     sort_order: 1
-    children:
-      - permission_code: orders:view
-        permission_name: 查看订单
-        sort_order: 1
-        data_rules:          # 必须引用上方 data_rules 中已声明的 rule_code
-          - stores
-          - owner_only
-        resources:
-          - type: API        # 格式为 "<HTTP_METHOD> <PATH>" 或 "<PATH>"（可省略 Method）
-            key: GET /orders/{id}
-            description: 获取订单详情
-          - type: BUTTON
-            key: btn_order_detail
-            meta:
-              tags: [detail, audit]
-          - type: FIELD
-            key: buyer_phone   # FIELD 的 key 长度上限为 64 字节
-            description: 买家手机号
-            meta:
-              label: 手机号
-              mask_rule: phone
-      - permission_code: orders:export
-        permission_name: 导出订单
-        sort_order: 2
-        status: disabled
-        resources:
-          - type: BUTTON
-            key: btn_order_export
-            meta: {}
+
+permissions:
+  - permission_code: orders:view
+    permission_name: 查看订单
+    group_code: orders       # 可选；非空时必须引用上方 permission_groups 中已声明的 group_code
+    sort_order: 1
+    data_rules:              # 必须引用上方 data_rules 中已声明的 rule_code
+      - stores
+      - owner_only
+    resources:
+      - type: API            # 格式为 "<HTTP_METHOD> <PATH>" 或 "<PATH>"（可省略 Method）
+        key: GET /orders/{id}
+        description: 获取订单详情
+      - type: BUTTON
+        key: btn_order_detail
+        meta:
+          tags: [detail, audit]
+      - type: FIELD
+        key: buyer_phone     # FIELD 的 key 长度上限为 64 字节
+        description: 买家手机号
+        meta:
+          label: 手机号
+          mask_rule: phone
+  - permission_code: orders:export
+    permission_name: 导出订单
+    group_code: orders
+    depends_on:              # 可选；纯前端展示元数据，导入时校验配置内存在性，管理端视图自动过滤非启用项，不影响后端鉴权
+      - orders:view
+    sort_order: 2
+    status: disabled
+    resources:
+      - type: BUTTON
+        key: btn_order_export
+        meta: {}
 
 menus:
   - menu_code: dashboard
@@ -406,7 +409,7 @@ menus:
         meta:
           path: /orders
           hidden: false
-        permissions:         # 必须引用上方 permissions 树中已声明的 permission_code
+        permissions:         # 必须引用上方 permissions 中已声明的 permission_code
           - orders:view
           - orders:export
 ```
@@ -414,23 +417,25 @@ menus:
 ### 字段与校验约定
 
 - **严格 Schema 与文档限制**：`ImportYAML` / `ImportJSON` 均采用严格字段校验（未知字段会返回 `perm.ErrInvalid`）；单次仅支持**单个 YAML/JSON 文档**，文件大小上限为 `16 MiB`。
-- **树形结构表示**：`permissions` 与 `menus` 均通过嵌套 `children` 表达父子层级（无需手写 `parent_code`），同一应用内 `permission_code`、`menu_code`、`rule_code`、`subject_type` 均不可重复。
+- **扁平权限与树形菜单**：`permissions` 为扁平列表，通过 `group_code` 关联 `permission_groups` 中的分组；`menus` 通过嵌套 `children` 表达父子层级（无需手写 `parent_code`）；同一应用内 `group_code`、`permission_code`、`menu_code`、`rule_code`、`subject_type` 均不可重复。
 - **默认值与不可变字段**：
   - `status` 省略时默认为 `enabled`；`ExportConfig` / `ExportYAML` / `ExportJSON` 会自动省略 `enabled` 以保持精简，仅显式输出 `status: disabled`。
   - 已存在的数据规则不允许通过导入修改 `scope_type` 或 `expression_type`（修改会返回 `perm.ErrInvalid`）。
 - **元信息（`meta`）与长度限制**：
-  - `menus[].meta` 必须是对象类型（或省略/`null`），编码为 JSON 后不超过 `32 KiB`；`permissions[].resources[].meta` 支持任意合法 JSON 值（对象、数组、标量等），不超过 `32 KiB`；`data_rules[].expression` 不超过 `32 KiB`。
-- **删除保护**：默认 `ImportOptions{AllowDelete: false}` 时，若导入配置中缺少存量的顶级对象（`permissions`、`data_rules`、`menus`、`subject_types`）或缺少存量 `FIELD` 资源，将返回 `perm.ErrProtected` 并原子回滚；确认需级联删除时显式传入 `AllowDelete: true`。仍在配置中的权限/菜单内部变更（`API`/`BUTTON` 资源、权限与数据规则绑定、菜单与权限关联）会按导入配置全量同步。
+  - `menus[].meta` 必须是对象类型（或省略/`null`），编码为 JSON 后不超过 `32 KiB`；`permissions[].resources[].meta` 支持任意合法 JSON 值（对象、数组、标量等），不超过 `32 KiB`；`permissions[].depends_on` 最多 `32` 项（自动去重排序，禁止自引用；导入时校验目标存在于本配置中，导出时自动剔除已删除的悬空依赖，管理端视图自动过滤非启用项）；`data_rules[].expression` 不超过 `32 KiB`。
+- **删除保护**：默认 `ImportOptions{AllowDelete: false}` 时，若导入配置中缺少存量的顶级对象（`permissions`、`data_rules`、`menus`、`subject_types`）或缺少存量 `FIELD` 资源，将返回 `perm.ErrProtected` 并原子回滚；确认需级联删除时显式传入 `AllowDelete: true`。`permission_groups` 仅用于管理端展示，导入时移除未使用的分组不受 `AllowDelete` 阻塞且不递增 `revision`。仍在配置中的权限/菜单内部变更（`API`/`BUTTON` 资源、权限与数据规则绑定、菜单与权限关联）会按导入配置全量同步。
 
 ### Go 调用示例
 
 ```go
 // 1. 直接使用公开结构体 perm.AppConfig 进行导出与导入
+// （单应用视图 app.Admin().Import* 会校验配置内 app.app_code 与当前应用一致，不一致返回 perm.ErrInvalid；
+// 多应用统一导入亦可直接使用 client.Admin().Import*）
 cfg, err := app.Admin().ExportConfig(ctx)
 if err != nil {
 	log.Fatal(err)
 }
-if err := client.Admin().ImportConfig(ctx, cfg, perm.ImportOptions{AllowDelete: false}); err != nil {
+if err := app.Admin().ImportConfig(ctx, cfg, perm.ImportOptions{AllowDelete: false}); err != nil {
 	log.Fatal(err)
 }
 
@@ -441,7 +446,7 @@ if err != nil {
 }
 defer f.Close()
 
-if err := client.Admin().ImportYAML(ctx, f, perm.ImportOptions{AllowDelete: false}); err != nil {
+if err := app.Admin().ImportYAML(ctx, f, perm.ImportOptions{AllowDelete: false}); err != nil {
 	log.Fatal(err)
 }
 
@@ -453,7 +458,7 @@ if err := app.Admin().ExportYAML(ctx, &yamlBuf); err != nil {
 if err := app.Admin().ExportJSON(ctx, &jsonBuf); err != nil {
 	log.Fatal(err)
 }
-if err := client.Admin().ImportJSON(ctx, &jsonBuf, perm.ImportOptions{AllowDelete: false}); err != nil {
+if err := app.Admin().ImportJSON(ctx, &jsonBuf, perm.ImportOptions{AllowDelete: false}); err != nil {
 	log.Fatal(err)
 }
 ```

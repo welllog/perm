@@ -94,8 +94,12 @@ func TestPerf1_SingleDataScopeChecksUseIndexedPointLookup(t *testing.T) {
 	require.GreaterOrEqual(t, f.proxy.dataGrantScopeChecks.Load(), int64(6))
 }
 
-func TestPerf2_CreatePermissionsMemoizedParentValidationAndEmptyNoop(t *testing.T) {
+func TestPerf2_CreatePermissionsBatchGroupValidationAndEmptyNoop(t *testing.T) {
 	f := newFixture(t, nil)
+	require.NoError(t, f.a.CreatePermissionGroup(ctx, "shop", perm.CreatePermissionGroupInput{
+		GroupCode: "grp_a",
+		GroupName: "分组A",
+	}))
 
 	rev0 := f.appRevision(t, "shop")
 	require.NoError(t, f.a.CreatePermissions(ctx, "shop", nil))
@@ -111,27 +115,26 @@ func TestPerf2_CreatePermissionsMemoizedParentValidationAndEmptyNoop(t *testing.
 	require.Equal(t, rev0, rev2)
 
 	err = f.a.CreatePermissions(ctx, "shop", []perm.CreatePermissionInput{
-		{PermissionCode: "c1", PermissionName: "c1", ParentCode: "c2"},
-		{PermissionCode: "c2", PermissionName: "c2", ParentCode: "c1"},
+		{PermissionCode: "c1", PermissionName: "c1", GroupCode: "missing_grp"},
 	})
-	require.ErrorIs(t, err, perm.ErrInvalid)
+	require.ErrorIs(t, err, perm.ErrNotFound)
 
 	inputs := make([]perm.CreatePermissionInput, 0, 200)
 	for i := range 200 {
 		code := fmt.Sprintf("p_%03d", i)
-		parent := ""
+		groupCode := ""
 		if i%5 != 0 {
-			parent = fmt.Sprintf("p_%03d", i-1)
+			groupCode = "grp_a"
 		}
 		inputs = append(inputs, perm.CreatePermissionInput{
 			PermissionCode: code,
 			PermissionName: code,
-			ParentCode:     parent,
+			GroupCode:      groupCode,
 		})
 	}
 	f.proxy.resetCounts()
 	require.NoError(t, f.a.CreatePermissions(ctx, "shop", inputs))
-	// 批内自闭环父子关系仅触发 LockApp / ReservePermUIDs 的少量读取，零逐节点 auth_permission SELECT。
+	// 批内去重校验 group_code 仅触发少量读取，零逐条 auth_permission_group SELECT。
 	require.LessOrEqual(t, f.proxy.totalReads.Load(), int64(5))
 }
 

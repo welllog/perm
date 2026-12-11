@@ -281,30 +281,33 @@ func TestAppConfigAndJSONYAMLImportExportRoundtrip(t *testing.T) {
 			{RuleCode: "stores", RuleName: "门店", ScopeType: "STORE", ExpressionType: perm.In},
 			{RuleCode: "owner_only", RuleName: "本人", ScopeType: "ORDER", ExpressionType: perm.Custom, Expression: "a < b && c > 0", Status: perm.Disabled},
 		},
+		PermissionGroups: []perm.PermissionGroupConfig{
+			{
+				GroupCode: "orders",
+				GroupName: "订单",
+				SortOrder: 1,
+			},
+		},
 		Permissions: []perm.PermissionConfig{
 			{
-				PermissionCode: "orders",
-				PermissionName: "订单",
+				PermissionCode: "orders:view",
+				PermissionName: "查看订单",
+				GroupCode:      "orders",
 				SortOrder:      1,
-				Children: []perm.PermissionConfig{
-					{
-						PermissionCode: "orders:view",
-						PermissionName: "查看订单",
-						SortOrder:      1,
-						DataRules:      inputRules,
-						Resources: []perm.ResourceConfig{
-							{Type: perm.API, Key: "GET /orders/{id}"},
-							{Type: perm.Button, Key: "btn_flag", Meta: falseMeta},
-							{Type: perm.Field, Key: "buyer_phone", Meta: fieldMeta},
-						},
-					},
-					{
-						PermissionCode: "orders:export",
-						PermissionName: "导出订单",
-						SortOrder:      2,
-						Status:         perm.Disabled,
-					},
+				DataRules:      inputRules,
+				Resources: []perm.ResourceConfig{
+					{Type: perm.API, Key: "GET /orders/{id}"},
+					{Type: perm.Button, Key: "btn_flag", Meta: falseMeta},
+					{Type: perm.Field, Key: "buyer_phone", Meta: fieldMeta},
 				},
+			},
+			{
+				PermissionCode: "orders:export",
+				PermissionName: "导出订单",
+				GroupCode:      "orders",
+				DependsOn:      []string{"orders:view"},
+				SortOrder:      2,
+				Status:         perm.Disabled,
 			},
 		},
 		Menus: []perm.MenuConfig{
@@ -584,10 +587,10 @@ func TestListAndGrantQueriesIncludeDisabledFilter(t *testing.T) {
 	f := newFixture(t, nil)
 	appAdmin := f.c.App("shop").Admin()
 
-	// 权限：p_dis(禁用父) -> p_child(启用子)，以及独立启用 p_en。
+	// 权限：p_dis(禁用)，以及启用 p_child / p_en。
 	require.NoError(t, appAdmin.CreatePermissions(ctx, []perm.CreatePermissionInput{
-		{PermissionCode: "p_dis", PermissionName: "禁用父", Status: perm.Disabled},
-		{PermissionCode: "p_child", PermissionName: "启用子", ParentCode: "p_dis", Status: perm.Enabled},
+		{PermissionCode: "p_dis", PermissionName: "禁用项", Status: perm.Disabled},
+		{PermissionCode: "p_child", PermissionName: "启用子", Status: perm.Enabled},
 		{PermissionCode: "p_en", PermissionName: "启用项", Status: perm.Enabled},
 	}))
 
@@ -619,10 +622,12 @@ func TestListAndGrantQueriesIncludeDisabledFilter(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, allPerms, 3)
 
-	// GetPermissionTree 仍能正确提升禁用父节点下的启用子权限。
-	permTree, err := appAdmin.GetPermissionTree(ctx)
+	// GetPermissionGroupView 仅返回启用权限。
+	permGroups, err := appAdmin.GetPermissionGroupView(ctx)
 	require.NoError(t, err)
-	require.Len(t, permTree, 2)
+	require.Len(t, permGroups, 1)
+	require.Empty(t, permGroups[0].GroupCode)
+	require.Len(t, permGroups[0].Permissions, 2)
 
 	// 2. ListMenus
 	enMenus, err := appAdmin.ListMenus(ctx, false)

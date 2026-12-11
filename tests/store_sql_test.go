@@ -14,6 +14,7 @@ func TestSchemaSQLAndMigrateIdempotency(t *testing.T) {
 		"auth_app",
 		"auth_subject_type",
 		"auth_role",
+		"auth_permission_group",
 		"auth_permission",
 		"auth_permission_resource",
 		"auth_menu",
@@ -33,7 +34,6 @@ func TestSchemaSQLAndMigrateIdempotency(t *testing.T) {
 		for _, table := range tables {
 			require.Contains(t, ddl, table, "dialect=%s missing table %s", dialect, table)
 		}
-		require.Contains(t, ddl, "ix_permission_parent", "dialect=%s missing permission parent index", dialect)
 		require.Contains(t, ddl, "ix_menu_parent", "dialect=%s missing menu parent index", dialect)
 		require.Contains(t, ddl, "ix_grant_runtime", "dialect=%s missing grant runtime covering index", dialect)
 	}

@@ -17,12 +17,13 @@ import (
 
 const maxImportBytes = 16 << 20
 
-// ImportConfig 在单个事务中以全量声明式语义幂等同步 [AppConfig] 描述的应用配置、主体类型、数据规则、菜单与权限树；
+// ImportConfig 在单个事务中以全量声明式语义幂等同步 [AppConfig] 描述的应用配置、主体类型、数据规则、权限分组、功能权限与菜单树；
 // 角色与全部动态主体授权不在导入范围内，已有权限原地更新并完整保留 perm_uid。
 //
 // 删除保护与状态约定：
 //   - 默认（AllowDelete=false）下，若导入会导致删除存量顶级定义（权限、数据规则、菜单、主体类型）
 //     或 FIELD 资源（防止级联清空关联字段授权），则返回 [ErrProtected] 并原子回滚；设 AllowDelete=true 时放行级联删除；
+//   - permission_groups 仅用于管理端展示，导入时移除未使用的分组不受 AllowDelete 阻塞且不递增 revision；
 //   - 仍在配置中的权限/菜单内部属性变更（API/BUTTON 资源、权限-规则绑定、菜单-权限关联）始终按配置全量同步；
 //   - 省略 status 默认取 [Enabled]；临时停用某项（保留历史授权）请显式声明 [Disabled]。
 func (a *Admin) ImportConfig(ctx context.Context, cfg AppConfig, opts ImportOptions) error {
@@ -69,11 +70,7 @@ func (a *Admin) ImportConfig(ctx context.Context, cfg AppConfig, opts ImportOpti
 // ImportYAML 从严格校验的单个 YAML 文档（不超过 16 MiB）解析 [AppConfig] 并调用 [Admin.ImportConfig] 执行全量声明式同步。
 // 由于 YAML 1.2 兼容 JSON，亦可直接通过 [Admin.ImportJSON] 以原生 JSON 严格解码导入。
 func (a *Admin) ImportYAML(ctx context.Context, reader io.Reader, opts ImportOptions) error {
-	cfg, err := decodeSingleAppConfig(reader, "YAML", func(r io.Reader) singleDocDecoder {
-		dec := yaml.NewDecoder(r)
-		dec.KnownFields(true)
-		return dec
-	})
+	cfg, err := decodeAppConfigYAML(reader)
 	if err != nil {
 		return err
 	}
@@ -82,15 +79,27 @@ func (a *Admin) ImportYAML(ctx context.Context, reader io.Reader, opts ImportOpt
 
 // ImportJSON 从严格校验的单个 JSON 文档（不允许未知字段，不超过 16 MiB）解析 [AppConfig] 并调用 [Admin.ImportConfig] 执行全量声明式同步。
 func (a *Admin) ImportJSON(ctx context.Context, reader io.Reader, opts ImportOptions) error {
-	cfg, err := decodeSingleAppConfig(reader, "JSON", func(r io.Reader) singleDocDecoder {
-		dec := json.NewDecoder(r)
-		dec.DisallowUnknownFields()
-		return dec
-	})
+	cfg, err := decodeAppConfigJSON(reader)
 	if err != nil {
 		return err
 	}
 	return a.ImportConfig(ctx, cfg, opts)
+}
+
+func decodeAppConfigYAML(reader io.Reader) (AppConfig, error) {
+	return decodeSingleAppConfig(reader, "YAML", func(r io.Reader) singleDocDecoder {
+		dec := yaml.NewDecoder(r)
+		dec.KnownFields(true)
+		return dec
+	})
+}
+
+func decodeAppConfigJSON(reader io.Reader) (AppConfig, error) {
+	return decodeSingleAppConfig(reader, "JSON", func(r io.Reader) singleDocDecoder {
+		dec := json.NewDecoder(r)
+		dec.DisallowUnknownFields()
+		return dec
+	})
 }
 
 type singleDocDecoder interface {
@@ -142,32 +151,33 @@ type parsedMenu struct {
 }
 
 type parsedAppConfig struct {
-	appCode          string
-	app              UpdateAppInput
-	subjectTypes     []SubjectTypeInput
-	seenSubjectTypes setz.Set[string]
-	dataRules        []CreateDataRuleInput
-	seenDataRules    setz.Set[string]
-	permissions      []parsedPermission
-	permByCode       map[string]*parsedPermission
-	menus            []parsedMenu
-	seenMenus        setz.Set[string]
+	appCode              string
+	app                  UpdateAppInput
+	subjectTypes         []SubjectTypeInput
+	seenSubjectTypes     setz.Set[string]
+	dataRules            []CreateDataRuleInput
+	seenDataRules        setz.Set[string]
+	permissionGroups     []CreatePermissionGroupInput
+	seenPermissionGroups setz.Set[string]
+	permissions          []parsedPermission
+	permByCode           map[string]*parsedPermission
+	menus                []parsedMenu
+	seenMenus            setz.Set[string]
 }
 
 func parseAppConfig(config AppConfig) (*parsedAppConfig, error) {
-	appCode := config.App.AppCode
-	appInput := UpdateAppInput{
+	createApp := CreateAppInput{
+		AppCode: config.App.AppCode,
 		AppName: config.App.AppName,
 		Status:  config.App.Status,
 	}
-	if !validateAppCode(appCode) {
-		return nil, fmt.Errorf("%w: app_code", ErrInvalid)
-	}
-	if err := defaultStatus(&appInput.Status); err != nil {
+	if err := validateCreateApp(&createApp); err != nil {
 		return nil, err
 	}
-	if err := validateUpdateApp(appCode, &appInput); err != nil {
-		return nil, err
+	appCode := createApp.AppCode
+	appInput := UpdateAppInput{
+		AppName: createApp.AppName,
+		Status:  createApp.Status,
 	}
 
 	subjectTypes, seenSubjectTypes, err := parseSubjectTypes(config.SubjectTypes)
@@ -178,7 +188,11 @@ func parseAppConfig(config AppConfig) (*parsedAppConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	permissions, permByCode, err := parsePermissions(config.Permissions, seenDataRules)
+	permissionGroups, seenPermissionGroups, err := parsePermissionGroups(config.PermissionGroups)
+	if err != nil {
+		return nil, err
+	}
+	permissions, permByCode, err := parsePermissions(config.Permissions, seenDataRules, seenPermissionGroups)
 	if err != nil {
 		return nil, err
 	}
@@ -188,16 +202,18 @@ func parseAppConfig(config AppConfig) (*parsedAppConfig, error) {
 	}
 
 	return &parsedAppConfig{
-		appCode:          appCode,
-		app:              appInput,
-		subjectTypes:     subjectTypes,
-		seenSubjectTypes: seenSubjectTypes,
-		dataRules:        dataRules,
-		seenDataRules:    seenDataRules,
-		permissions:      permissions,
-		permByCode:       permByCode,
-		menus:            menus,
-		seenMenus:        seenMenus,
+		appCode:              appCode,
+		app:                  appInput,
+		subjectTypes:         subjectTypes,
+		seenSubjectTypes:     seenSubjectTypes,
+		dataRules:            dataRules,
+		seenDataRules:        seenDataRules,
+		permissionGroups:     permissionGroups,
+		seenPermissionGroups: seenPermissionGroups,
+		permissions:          permissions,
+		permByCode:           permByCode,
+		menus:                menus,
+		seenMenus:            seenMenus,
 	}, nil
 }
 
@@ -248,87 +264,112 @@ func parseDataRules(items []DataRuleConfig) ([]CreateDataRuleInput, setz.Set[str
 	return out, seen, nil
 }
 
+func parsePermissionGroups(items []PermissionGroupConfig) ([]CreatePermissionGroupInput, setz.Set[string], error) {
+	seen := make(setz.Set[string], len(items))
+	out := make([]CreatePermissionGroupInput, 0, len(items))
+	for _, item := range items {
+		if seen.Has(item.GroupCode) {
+			return nil, nil, fmt.Errorf("%w: duplicate permission_group %s", ErrInvalid, item.GroupCode)
+		}
+		groupName := item.GroupName
+		if err := validatePermissionGroupFields(item.GroupCode, &groupName, item.Description, item.SortOrder); err != nil {
+			return nil, nil, err
+		}
+		seen.Add(item.GroupCode)
+		out = append(out, CreatePermissionGroupInput{
+			GroupCode:   item.GroupCode,
+			GroupName:   groupName,
+			Description: item.Description,
+			SortOrder:   item.SortOrder,
+		})
+	}
+	return out, seen, nil
+}
+
 func parsePermissions(
 	nodes []PermissionConfig,
 	seenDataRules setz.Set[string],
+	seenPermissionGroups setz.Set[string],
 ) ([]parsedPermission, map[string]*parsedPermission, error) {
-	permissions := make([]parsedPermission, 0)
-	seenPermCodes := make(setz.Set[string])
+	permissions := make([]parsedPermission, 0, len(nodes))
+	seenPermCodes := make(setz.Set[string], len(nodes))
 	apiEntries := make([]routeEntry, 0)
 
-	var walk func([]PermissionConfig, string) error
-	walk = func(list []PermissionConfig, parent string) error {
-		for _, node := range list {
-			if seenPermCodes.Has(node.PermissionCode) {
-				return fmt.Errorf("%w: duplicate permission %s", ErrInvalid, node.PermissionCode)
+	for _, node := range nodes {
+		if seenPermCodes.Has(node.PermissionCode) {
+			return nil, nil, fmt.Errorf("%w: duplicate permission %s", ErrInvalid, node.PermissionCode)
+		}
+		seenPermCodes.Add(node.PermissionCode)
+		status := node.Status
+		permName := node.PermissionName
+		if err := validatePermissionFields(node.PermissionCode, &permName, node.Description, node.SortOrder, &status, true); err != nil {
+			return nil, nil, err
+		}
+		if node.GroupCode != "" {
+			if !validateCode(node.GroupCode) {
+				return nil, nil, fmt.Errorf("%w: group_code %q", ErrInvalid, node.GroupCode)
 			}
-			seenPermCodes.Add(node.PermissionCode)
-			status := node.Status
-			permName := node.PermissionName
-			if err := validatePermissionFields(node.PermissionCode, &permName, node.Description, node.SortOrder, &status, true); err != nil {
-				return err
-			}
-
-			seenRes := make(setz.Set[resourceCompositeKey], len(node.Resources))
-			resources := make([]UpdateResourceInput, 0, len(node.Resources))
-			for _, item := range node.Resources {
-				resInput := UpdateResourceInput{
-					PermissionCode: node.PermissionCode,
-					ResourceType:   item.Type,
-					ResourceKey:    item.Key,
-					Description:    item.Description,
-					MetaInfo:       item.Meta,
-					Status:         item.Status,
-				}
-				if err := validateResourceInput(&resInput, true); err != nil {
-					return err
-				}
-				ck := resourceCompositeKey{typ: resInput.ResourceType, key: resInput.ResourceKey}
-				if seenRes.Has(ck) {
-					return fmt.Errorf("%w: duplicate resource %s %q in permission %s", ErrInvalid, resInput.ResourceType, resInput.ResourceKey, node.PermissionCode)
-				}
-				seenRes.Add(ck)
-				resources = append(resources, resInput)
-				if resInput.ResourceType == API {
-					apiEntries = append(apiEntries, routeEntry{
-						PermissionCode: resInput.PermissionCode,
-						Key:            resInput.ResourceKey,
-						Status:         resInput.Status,
-					})
-				}
-			}
-
-			for _, ruleCode := range node.DataRules {
-				if !validateCode(ruleCode) {
-					return fmt.Errorf("%w: data_rule %q", ErrInvalid, ruleCode)
-				}
-				if !seenDataRules.Has(ruleCode) {
-					return fmt.Errorf("%w: data rule %s", ErrNotFound, ruleCode)
-				}
-			}
-
-			permissions = append(permissions, parsedPermission{
-				input: UpdatePermissionInput{
-					PermissionCode: node.PermissionCode,
-					PermissionName: permName,
-					Description:    node.Description,
-					ParentCode:     parent,
-					SortOrder:      node.SortOrder,
-					Status:         status,
-				},
-				resources:     resources,
-				seenResources: seenRes,
-				dataRules:     uniqueSorted(node.DataRules),
-			})
-
-			if err := walk(node.Children, node.PermissionCode); err != nil {
-				return err
+			if !seenPermissionGroups.Has(node.GroupCode) {
+				return nil, nil, fmt.Errorf("%w: permission group %s", ErrNotFound, node.GroupCode)
 			}
 		}
-		return nil
-	}
-	if err := walk(nodes, ""); err != nil {
-		return nil, nil, err
+		deps, err := validateDependsOn(node.PermissionCode, node.DependsOn)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		seenRes := make(setz.Set[resourceCompositeKey], len(node.Resources))
+		resources := make([]UpdateResourceInput, 0, len(node.Resources))
+		for _, item := range node.Resources {
+			resInput := UpdateResourceInput{
+				PermissionCode: node.PermissionCode,
+				ResourceType:   item.Type,
+				ResourceKey:    item.Key,
+				Description:    item.Description,
+				MetaInfo:       item.Meta,
+				Status:         item.Status,
+			}
+			if err := validateResourceInput(&resInput, true); err != nil {
+				return nil, nil, err
+			}
+			ck := resourceCompositeKey{typ: resInput.ResourceType, key: resInput.ResourceKey}
+			if seenRes.Has(ck) {
+				return nil, nil, fmt.Errorf("%w: duplicate resource %s %q in permission %s", ErrInvalid, resInput.ResourceType, resInput.ResourceKey, node.PermissionCode)
+			}
+			seenRes.Add(ck)
+			resources = append(resources, resInput)
+			if resInput.ResourceType == API {
+				apiEntries = append(apiEntries, routeEntry{
+					PermissionCode: resInput.PermissionCode,
+					Key:            resInput.ResourceKey,
+					Status:         resInput.Status,
+				})
+			}
+		}
+
+		for _, ruleCode := range node.DataRules {
+			if !validateCode(ruleCode) {
+				return nil, nil, fmt.Errorf("%w: data_rule %q", ErrInvalid, ruleCode)
+			}
+			if !seenDataRules.Has(ruleCode) {
+				return nil, nil, fmt.Errorf("%w: data rule %s", ErrNotFound, ruleCode)
+			}
+		}
+
+		permissions = append(permissions, parsedPermission{
+			input: UpdatePermissionInput{
+				PermissionCode: node.PermissionCode,
+				PermissionName: permName,
+				Description:    node.Description,
+				GroupCode:      node.GroupCode,
+				DependsOn:      deps,
+				SortOrder:      node.SortOrder,
+				Status:         status,
+			},
+			resources:     resources,
+			seenResources: seenRes,
+			dataRules:     uniqueSorted(node.DataRules),
+		})
 	}
 	if _, err := buildRouteEntries(apiEntries); err != nil {
 		return nil, nil, err
@@ -336,6 +377,13 @@ func parsePermissions(
 	permByCode := make(map[string]*parsedPermission, len(permissions))
 	for i := range permissions {
 		permByCode[permissions[i].input.PermissionCode] = &permissions[i]
+	}
+	for _, p := range permissions {
+		for _, dep := range p.input.DependsOn {
+			if _, ok := permByCode[dep]; !ok {
+				return nil, nil, fmt.Errorf("%w: depends_on permission %s", ErrNotFound, dep)
+			}
+		}
 	}
 	return permissions, permByCode, nil
 }
@@ -430,6 +478,8 @@ type importPlan struct {
 	upsertDataRules        []CreateDataRuleInput
 	dataRuleRuntimeChanged bool
 	deleteDataRules        []string
+	upsertPermissionGroups []CreatePermissionGroupInput
+	deletePermissionGroups []string
 	createPermissions      []UpdatePermissionInput
 	updatePermissions      []UpdatePermissionInput
 	permStatusChanged      bool
@@ -472,6 +522,7 @@ func buildImportPlan(parsed *parsedAppConfig, snap *importSnapshot, opts ImportO
 	if err != nil {
 		return nil, err
 	}
+	planPermissionGroups(plan, parsed, snap)
 	deletedPermissions := planPermissions(plan, parsed, snap)
 	deletedFields := planResourcesAndRules(plan, parsed, snap, deletedPermissions, deletedDataRules)
 	planMenusAndPerms(plan, parsed, snap, deletedPermissions)
@@ -537,6 +588,21 @@ func planDataRules(plan *importPlan, parsed *parsedAppConfig, snap *importSnapsh
 		}
 	}
 	return deleted, nil
+}
+
+func planPermissionGroups(plan *importPlan, parsed *parsedAppConfig, snap *importSnapshot) {
+	oldGroups := make(map[string]PermissionGroup, len(snap.permissionGroups))
+	for _, g := range snap.permissionGroups {
+		oldGroups[g.GroupCode] = g
+		if !parsed.seenPermissionGroups.Has(g.GroupCode) {
+			plan.deletePermissionGroups = append(plan.deletePermissionGroups, g.GroupCode)
+		}
+	}
+	for _, g := range parsed.permissionGroups {
+		if old, ok := oldGroups[g.GroupCode]; !ok || permissionGroupChanged(old, UpdatePermissionGroupInput(g)) {
+			plan.upsertPermissionGroups = append(plan.upsertPermissionGroups, g)
+		}
+	}
 }
 
 func planPermissions(plan *importPlan, parsed *parsedAppConfig, snap *importSnapshot) setz.Set[string] {
@@ -671,7 +737,7 @@ func formatProtectedDeletes(perms, rules, menus, subjectTypes, fields []string) 
 		if len(items) == 0 {
 			return ""
 		}
-		sorted := uniqueSorted(items)
+		sorted := uniqueSortedInPlace(items)
 		if len(sorted) <= maxItemsPerKind {
 			return fmt.Sprintf("%s=[%s]", label, strings.Join(sorted, ", "))
 		}
@@ -732,6 +798,12 @@ func executeImportPlan(ctx context.Context, tx storeTx, appCode string, plan *im
 		}
 	}
 
+	if len(plan.upsertPermissionGroups) > 0 {
+		if err := tx.UpsertPermissionGroups(ctx, appCode, plan.upsertPermissionGroups); err != nil {
+			return nil, err
+		}
+	}
+
 	if len(plan.createPermissions) > 0 {
 		startUID, err := tx.ReservePermUIDs(ctx, appCode, uint64(len(plan.createPermissions)))
 		if err != nil {
@@ -744,7 +816,8 @@ func executeImportPlan(ctx context.Context, tx storeTx, appCode string, plan *im
 				PermissionCode: input.PermissionCode,
 				PermissionName: input.PermissionName,
 				Description:    input.Description,
-				ParentCode:     input.ParentCode,
+				GroupCode:      input.GroupCode,
+				DependsOn:      input.DependsOn,
 				SortOrder:      input.SortOrder,
 				Status:         input.Status,
 				PermUID:        startUID + uint64(i),
@@ -761,6 +834,11 @@ func executeImportPlan(ctx context.Context, tx storeTx, appCode string, plan *im
 	}
 	if len(plan.deletePermissions) > 0 {
 		if err := tx.DeletePermissionsCascade(ctx, appCode, plan.deletePermissions); err != nil {
+			return nil, err
+		}
+	}
+	if len(plan.deletePermissionGroups) > 0 {
+		if err := tx.DeletePermissionGroups(ctx, appCode, plan.deletePermissionGroups); err != nil {
 			return nil, err
 		}
 	}
@@ -817,7 +895,8 @@ func dataRuleRuntimeChanged(old DataRule, next CreateDataRuleInput) bool {
 func permissionChanged(old Permission, next UpdatePermissionInput) bool {
 	return old.PermissionName != next.PermissionName ||
 		old.Description != next.Description ||
-		old.ParentCode != next.ParentCode ||
+		old.GroupCode != next.GroupCode ||
+		!slices.Equal(old.DependsOn, next.DependsOn) ||
 		old.SortOrder != next.SortOrder ||
 		old.Status != next.Status
 }

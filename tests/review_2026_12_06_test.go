@@ -378,7 +378,16 @@ func TestReview20261206_SortOrderInt32Validation(t *testing.T) {
 			PermissionName: "P1",
 			SortOrder:      bad,
 		}), perm.ErrInvalid)
-		require.ErrorIs(t, f.a.MovePermission(ctx, "shop", "p1", "", bad), perm.ErrInvalid)
+		require.ErrorIs(t, f.a.CreatePermissionGroup(ctx, "shop", perm.CreatePermissionGroupInput{
+			GroupCode: "g_bad",
+			GroupName: "Bad",
+			SortOrder: bad,
+		}), perm.ErrInvalid)
+		require.ErrorIs(t, f.a.UpdatePermissionGroup(ctx, "shop", perm.UpdatePermissionGroupInput{
+			GroupCode: "g_bad",
+			GroupName: "Bad",
+			SortOrder: bad,
+		}), perm.ErrInvalid)
 		require.ErrorIs(t, f.a.CreateMenu(ctx, "shop", perm.CreateMenuInput{
 			MenuCode:  "m_bad",
 			MenuName:  "Bad",

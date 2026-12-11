@@ -199,9 +199,8 @@ func TestMenuTreeHelpers(t *testing.T) {
 	if len(roots[1].Children) != 3 || roots[1].Children[0].MenuCode != "sys:audit" || roots[1].Children[1].MenuCode != "sys:roles" || roots[1].Children[2].MenuCode != "sys:users" {
 		t.Fatalf("unexpected sys children: %+v", roots[1].Children)
 	}
-	roots[1].Meta[0] = 'Z'
-	if string(menus["sys"].Meta) != `{"group":"sys"}` {
-		t.Fatal("returned meta mutated source")
+	if string(roots[1].Meta) != `{"group":"sys"}` {
+		t.Fatalf("unexpected sys meta: %q", string(roots[1].Meta))
 	}
 }
 
