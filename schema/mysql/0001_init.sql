@@ -71,8 +71,7 @@ CREATE TABLE IF NOT EXISTS auth_permission_resource (
     created_at      DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at      DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
-    CONSTRAINT uk_permission_resource UNIQUE (app_code, permission_code, resource_type, resource_key),
-    KEY ix_resource_type (app_code, resource_type)
+    CONSTRAINT uk_permission_resource UNIQUE (app_code, permission_code, resource_type, resource_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='权限附属资源表';
 
 CREATE TABLE IF NOT EXISTS auth_grant (
@@ -113,8 +112,7 @@ CREATE TABLE IF NOT EXISTS auth_permission_data_rule (
     rule_code       VARCHAR(64) NOT NULL,
     created_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
-    CONSTRAINT uk_permission_data_rule UNIQUE (app_code, permission_code, rule_code),
-    KEY ix_perm_data_rule_rule (app_code, rule_code)
+    CONSTRAINT uk_permission_data_rule UNIQUE (app_code, permission_code, rule_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='功能权限与数据规则绑定表';
 
 CREATE TABLE IF NOT EXISTS auth_grant_data_scope (
@@ -126,8 +124,7 @@ CREATE TABLE IF NOT EXISTS auth_grant_data_scope (
     created_at DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
-    CONSTRAINT uk_grant_data_scope UNIQUE (app_code, subject, rule_code, scope_id),
-    KEY ix_data_rule (app_code, rule_code)
+    CONSTRAINT uk_grant_data_scope UNIQUE (app_code, subject, rule_code, scope_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='主体数据范围授权表';
 
 CREATE TABLE IF NOT EXISTS auth_grant_field_rule (
@@ -183,8 +180,7 @@ CREATE TABLE IF NOT EXISTS auth_menu (
     created_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
-    CONSTRAINT uk_menu UNIQUE (app_code, menu_code),
-    KEY ix_menu_parent (app_code, parent_code)
+    CONSTRAINT uk_menu UNIQUE (app_code, menu_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='菜单结构表';
 
 CREATE TABLE IF NOT EXISTS auth_menu_permission (
@@ -194,6 +190,5 @@ CREATE TABLE IF NOT EXISTS auth_menu_permission (
     permission_code VARCHAR(64) NOT NULL,
     created_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
-    CONSTRAINT uk_menu_permission UNIQUE (app_code, menu_code, permission_code),
-    KEY ix_menu_perm_permission (app_code, permission_code)
+    CONSTRAINT uk_menu_permission UNIQUE (app_code, menu_code, permission_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='菜单与功能权限关联表';

@@ -68,7 +68,6 @@ CREATE TABLE IF NOT EXISTS auth_permission_resource (
     updated_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_permission_resource UNIQUE (app_code, permission_code, resource_type, resource_key)
 );
-CREATE INDEX IF NOT EXISTS ix_resource_type ON auth_permission_resource (app_code, resource_type);
 COMMENT ON TABLE auth_permission_resource IS '权限附属资源表';
 
 CREATE TABLE IF NOT EXISTS auth_grant (
@@ -110,7 +109,6 @@ CREATE TABLE IF NOT EXISTS auth_permission_data_rule (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_permission_data_rule UNIQUE (app_code, permission_code, rule_code)
 );
-CREATE INDEX IF NOT EXISTS ix_perm_data_rule_rule ON auth_permission_data_rule (app_code, rule_code);
 COMMENT ON TABLE auth_permission_data_rule IS '功能权限与数据规则绑定表';
 
 CREATE TABLE IF NOT EXISTS auth_grant_data_scope (
@@ -123,7 +121,6 @@ CREATE TABLE IF NOT EXISTS auth_grant_data_scope (
     updated_at TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_grant_data_scope UNIQUE (app_code, subject, rule_code, scope_id)
 );
-CREATE INDEX IF NOT EXISTS ix_data_rule ON auth_grant_data_scope (app_code, rule_code);
 COMMENT ON TABLE auth_grant_data_scope IS '主体数据范围授权表';
 
 CREATE TABLE IF NOT EXISTS auth_grant_field_rule (
@@ -180,7 +177,6 @@ CREATE TABLE IF NOT EXISTS auth_menu (
     updated_at  TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_menu UNIQUE (app_code, menu_code)
 );
-CREATE INDEX IF NOT EXISTS ix_menu_parent ON auth_menu (app_code, parent_code);
 COMMENT ON TABLE auth_menu IS '菜单结构表';
 
 CREATE TABLE IF NOT EXISTS auth_menu_permission (
@@ -191,5 +187,4 @@ CREATE TABLE IF NOT EXISTS auth_menu_permission (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_menu_permission UNIQUE (app_code, menu_code, permission_code)
 );
-CREATE INDEX IF NOT EXISTS ix_menu_perm_permission ON auth_menu_permission (app_code, permission_code);
 COMMENT ON TABLE auth_menu_permission IS '菜单与功能权限关联表';
