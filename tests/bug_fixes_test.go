@@ -87,8 +87,8 @@ func TestBug2_ConditionalWritesAcquireLockAppFirst(t *testing.T) {
 		{"UpdatePermission with Status", func() error {
 			return a.UpdatePermission(ctx, "shop", perm.UpdatePermissionInput{PermissionCode: "p1", PermissionName: "p1b", Status: perm.Enabled})
 		}},
-		{"MovePermission", func() error {
-			return a.MovePermission(ctx, "shop", "p1", "", 10)
+		{"MoveMenu", func() error {
+			return a.MoveMenu(ctx, "shop", "m1", "", 10)
 		}},
 		{"SetResourceStatus", func() error {
 			return a.SetResourceStatus(ctx, "shop", perm.ResourceKey{PermissionCode: "p1", ResourceType: perm.Button, ResourceKey: "btn1"}, perm.Disabled)
@@ -516,23 +516,24 @@ func TestBug6_ValidationLimitsUTF8YAMLWrappingAndDeleteResource(t *testing.T) {
 }
 
 func TestBug7_ReviewFixesRegression(t *testing.T) {
-	t.Run("GetPermissionTree breaks self-cycle and disabled-ancestor cycle safely", func(t *testing.T) {
+	t.Run("GetMenuPermissionTree breaks self-cycle and disabled-ancestor cycle safely", func(t *testing.T) {
 		base := newFixture(t, nil)
+		base.permission(t, "p1", "")
 		_, err := base.proxy.rawDB.ExecContext(ctx, `
-			INSERT INTO auth_permission (app_code, permission_code, permission_name, parent_code, sort_order, perm_uid, status, created_at, updated_at)
+			INSERT INTO auth_menu (app_code, parent_code, menu_code, menu_name, sort_order, is_public, status, created_at, updated_at)
 			VALUES
-			('shop', 'p1', 'p1', 'd1', 1, 1, 'enabled', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
-			('shop', 'd1', 'd1', 'p1', 2, 2, 'disabled', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
-			('shop', 'p2', 'p2', 'p2', 3, 3, 'enabled', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+			('shop', 'd1', 'm1', 'm1', 1, 0, 'enabled', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+			('shop', 'm1', 'd1', 'd1', 2, 0, 'disabled', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+			('shop', 'm2', 'm2', 'm2', 3, 0, 'enabled', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 		`)
 		require.NoError(t, err)
+		require.NoError(t, base.a.SetMenuPermissions(ctx, "shop", "m1", []string{"p1"}))
 
-		tree, err := base.a.GetPermissionTree(ctx, "shop")
+		tree, err := base.a.GetMenuPermissionTree(ctx, "shop")
 		require.NoError(t, err)
-		require.Len(t, tree, 2)
-		for _, node := range tree {
-			require.Empty(t, node.Children)
-		}
+		require.Len(t, tree, 1)
+		require.Equal(t, perm.MenuPermissionNodePermission, tree[0].Type)
+		require.Equal(t, "p1", tree[0].Code)
 		_, err = json.Marshal(tree)
 		require.NoError(t, err)
 	})

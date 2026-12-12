@@ -353,6 +353,7 @@ func (t *sqlTxStore) HasAppDefinitions(ctx context.Context, appCode string) (boo
 	tables := []string{
 		"auth_subject_type",
 		"auth_role",
+		"auth_permission_group",
 		"auth_permission",
 		"auth_data_rule",
 		"auth_menu",
@@ -397,6 +398,7 @@ func (t *sqlTxStore) DeleteAppCascade(ctx context.Context, appCode string) error
 		"auth_data_rule",
 		"auth_grant_field_rule",
 		"auth_permission",
+		"auth_permission_group",
 		"auth_user_role",
 		"auth_role",
 		"auth_subject_type",

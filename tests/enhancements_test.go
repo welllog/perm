@@ -861,7 +861,7 @@ func TestSuperRoleLifecycleAndShortCircuit(t *testing.T) {
 func TestSuperRoleMenuTree(t *testing.T) {
 	f := newFixture(t, newCache())
 	f.permission(t, "root", "")
-	f.permission(t, "leaf", "root")
+	f.permission(t, "leaf", "")
 	f.permission(t, "off_perm", "")
 	require.NoError(t, f.a.SetPermissionStatus(ctx, "shop", "off_perm", perm.Disabled))
 

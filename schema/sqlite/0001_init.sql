@@ -22,13 +22,26 @@ CREATE TABLE IF NOT EXISTS auth_subject_type (
     CONSTRAINT uk_subject_type UNIQUE (app_code, subject_type)
 );
 
+CREATE TABLE IF NOT EXISTS auth_permission_group (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    app_code    TEXT    NOT NULL,
+    group_code  TEXT    NOT NULL,
+    group_name  TEXT    NOT NULL,
+    description TEXT    NOT NULL DEFAULT '',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uk_permission_group UNIQUE (app_code, group_code)
+);
+
 CREATE TABLE IF NOT EXISTS auth_permission (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     app_code        TEXT    NOT NULL,
     permission_code TEXT    NOT NULL,
     permission_name TEXT    NOT NULL,
     description     TEXT    NOT NULL DEFAULT '',
-    parent_code     TEXT    NOT NULL DEFAULT '',
+    group_code      TEXT    NOT NULL DEFAULT '',
+    depends_on      TEXT    NULL,
     sort_order      INTEGER NOT NULL DEFAULT 0,
     status          TEXT    NOT NULL DEFAULT 'enabled',
     perm_uid        INTEGER NOT NULL,
@@ -37,7 +50,6 @@ CREATE TABLE IF NOT EXISTS auth_permission (
     CONSTRAINT uk_permission UNIQUE (app_code, permission_code),
     CONSTRAINT uk_perm_uid UNIQUE (app_code, perm_uid)
 );
-CREATE INDEX IF NOT EXISTS ix_permission_parent ON auth_permission (app_code, parent_code);
 
 CREATE TABLE IF NOT EXISTS auth_permission_resource (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -41,20 +41,24 @@ menus:
         meta:
           path: /orders
         permissions: [view]
+permission_groups:
+  - group_code: orders
+    group_name: 订单分组
 permissions:
   - permission_code: root
-    permission_name: 订单分组
-    children:
-      - permission_code: view
-        permission_name: 查看
-        data_rules: [stores]
-        resources:
-          - type: FIELD
-            key: phone
-          - type: API
-            key: GET /orders/{id}
-          - type: BUTTON
-            key: btn_view
+    permission_name: 订单入口
+    group_code: orders
+  - permission_code: view
+    permission_name: 查看
+    group_code: orders
+    data_rules: [stores]
+    resources:
+      - type: FIELD
+        key: phone
+      - type: API
+        key: GET /orders/{id}
+      - type: BUTTON
+        key: btn_view
 `
 
 const movedFullYAML = `
@@ -143,7 +147,7 @@ func TestImportPreservesIdentityAndAssignments(t *testing.T) {
 	require.NoError(t, err)
 	for _, p := range listedPerms {
 		if p.PermissionCode == "view" {
-			require.Empty(t, p.ParentCode)
+			require.Empty(t, p.GroupCode)
 		}
 	}
 
@@ -212,18 +216,22 @@ menus:
         meta:
           path: /orders
         permissions: []
+permission_groups:
+  - group_code: orders
+    group_name: 订单分组
 permissions:
   - permission_code: root
-    permission_name: 订单分组
-    children:
-      - permission_code: view
-        permission_name: 查看
-        data_rules: []
-        resources:
-          - type: FIELD
-            key: phone
-          - type: API
-            key: GET /v2/orders/{id}
+    permission_name: 订单入口
+    group_code: orders
+  - permission_code: view
+    permission_name: 查看
+    group_code: orders
+    data_rules: []
+    resources:
+      - type: FIELD
+        key: phone
+      - type: API
+        key: GET /v2/orders/{id}
 `
 	require.NoError(t, f.a.ImportYAML(ctx, strings.NewReader(syncBindingsAndAPIs), perm.ImportOptions{}))
 	rs, err := f.a.ListResources(ctx, "shop", "view")
@@ -242,7 +250,7 @@ permissions:
 	require.NoError(t, err)
 	require.Equal(t, perm.FieldAccess{"phone": perm.Read}, savedFields)
 
-	withoutField := strings.Replace(syncBindingsAndAPIs, "          - type: FIELD\n            key: phone\n", "", 1)
+	withoutField := strings.Replace(syncBindingsAndAPIs, "      - type: FIELD\n        key: phone\n", "", 1)
 	beforeRev := f.appRevision(t, "shop")
 	err = f.a.ImportYAML(ctx, strings.NewReader(withoutField), perm.ImportOptions{})
 	require.ErrorIs(t, err, perm.ErrProtected)
@@ -518,29 +526,31 @@ menus:
         meta:
           path: /orders
         permissions: [orders:view]
+permission_groups:
+  - group_code: orders
+    group_name: 订单分组
 permissions:
-  - permission_code: orders
-    permission_name: 订单分组
-    children:
-      - permission_code: orders:view
-        permission_name: 查看订单
-        data_rules: [stores]
-        resources:
-          - type: API
-            key: GET /orders/{id}
-          - type: BUTTON
-            key: btn_orders_view
-          - type: FIELD
-            key: phone
-            meta: {label: 手机号}
-          - type: FIELD
-            key: amount
-            meta: {label: 金额}
-      - permission_code: orders:export
-        permission_name: 导出订单
-        resources:
-          - type: API
-            key: GET /orders/export
+  - permission_code: orders:view
+    permission_name: 查看订单
+    group_code: orders
+    data_rules: [stores]
+    resources:
+      - type: API
+        key: GET /orders/{id}
+      - type: BUTTON
+        key: btn_orders_view
+      - type: FIELD
+        key: phone
+        meta: {label: 手机号}
+      - type: FIELD
+        key: amount
+        meta: {label: 金额}
+  - permission_code: orders:export
+    permission_name: 导出订单
+    group_code: orders
+    resources:
+      - type: API
+        key: GET /orders/export
 `
 
 	require.NoError(t, f.a.ImportYAML(ctx, strings.NewReader(fullYAML), perm.ImportOptions{}))
@@ -590,32 +600,34 @@ menus:
         meta:
           path: /orders
         permissions: [orders:export]
+permission_groups:
+  - group_code: orders
+    group_name: 订单分组
 permissions:
-  - permission_code: orders
-    permission_name: 订单分组
-    children:
-      - permission_code: orders:view
-        permission_name: 查看订单
+  - permission_code: orders:view
+    permission_name: 查看订单
+    group_code: orders
+    status: disabled
+    data_rules: [stores]
+    resources:
+      - type: API
+        key: GET /orders/{id}
+      - type: BUTTON
+        key: btn_orders_view
+      - type: FIELD
+        key: phone
         status: disabled
-        data_rules: [stores]
-        resources:
-          - type: API
-            key: GET /orders/{id}
-          - type: BUTTON
-            key: btn_orders_view
-          - type: FIELD
-            key: phone
-            status: disabled
-            meta: {label: 手机号}
-          - type: FIELD
-            key: amount
-            status: disabled
-            meta: {label: 金额}
-      - permission_code: orders:export
-        permission_name: 导出订单
-        resources:
-          - type: API
-            key: GET /orders/export
+        meta: {label: 手机号}
+      - type: FIELD
+        key: amount
+        status: disabled
+        meta: {label: 金额}
+  - permission_code: orders:export
+    permission_name: 导出订单
+    group_code: orders
+    resources:
+      - type: API
+        key: GET /orders/export
 `
 	require.NoError(t, f.a.ImportYAML(ctx, strings.NewReader(disabledYAML), perm.ImportOptions{}))
 
@@ -811,40 +823,44 @@ menus:
         status: disabled
         permissions:
           - orders:view
-permissions:
-  - permission_code: orders
-    permission_name: 订单模块
+permission_groups:
+  - group_code: orders
+    group_name: 订单模块
     description: 顶级分组
     sort_order: 1
-    children:
-      - permission_code: orders:view
-        permission_name: 查看订单
-        sort_order: 1
-        data_rules:
-          - stores
-          - custom_expr
-        resources:
-          - type: API
-            key: GET /orders/{id}
-            description: 订单详情
-          - type: BUTTON
-            key: btn_tags
-            meta: [alpha, beta, 9007199254740993]
-          - type: FIELD
-            key: customer_phone
-            description: 手机号
-            status: disabled
-            meta:
-              label: 手机号
-              empty_obj: {}
-      - permission_code: orders:refund
-        permission_name: 订单退款
-        sort_order: 2
+permissions:
+  - permission_code: orders:view
+    permission_name: 查看订单
+    group_code: orders
+    sort_order: 1
+    data_rules:
+      - stores
+      - custom_expr
+    resources:
+      - type: API
+        key: GET /orders/{id}
+        description: 订单详情
+      - type: BUTTON
+        key: btn_tags
+        meta: [alpha, beta, 9007199254740993]
+      - type: FIELD
+        key: customer_phone
+        description: 手机号
         status: disabled
-        resources:
-          - type: BUTTON
-            key: btn_refund
-            meta: {}
+        meta:
+          label: 手机号
+          empty_obj: {}
+  - permission_code: orders:refund
+    permission_name: 订单退款
+    group_code: orders
+    depends_on:
+      - orders:view
+    sort_order: 2
+    status: disabled
+    resources:
+      - type: BUTTON
+        key: btn_refund
+        meta: {}
 `
 	require.NoError(t, f.a.ImportYAML(ctx, strings.NewReader(richYAML), perm.ImportOptions{}))
 	f.role(t, "manager")
@@ -892,4 +908,210 @@ permissions:
 	ioErr := errors.New("disk full")
 	require.ErrorIs(t, f.a.ExportYAML(ctx, "shop", failingWriter{err: ioErr}), ioErr)
 	require.ErrorIs(t, f.a.ExportYAML(ctx, "shop", shortWriter{}), io.ErrShortWrite)
+}
+
+func TestImportPermissionGroupsAndDependsOn(t *testing.T) {
+	f := newFixture(t, nil)
+
+	const badGroupYAML = `
+app:
+  app_code: shop
+  app_name: 商城
+permissions:
+  - permission_code: orders:view
+    permission_name: 查看订单
+    group_code: missing_group
+`
+	require.ErrorIs(t, f.a.ImportYAML(ctx, strings.NewReader(badGroupYAML), perm.ImportOptions{}), perm.ErrNotFound)
+
+	const badDependsYAML = `
+app:
+  app_code: shop
+  app_name: 商城
+permissions:
+  - permission_code: orders:edit
+    permission_name: 编辑订单
+    depends_on: [orders:missing]
+`
+	require.ErrorIs(t, f.a.ImportYAML(ctx, strings.NewReader(badDependsYAML), perm.ImportOptions{}), perm.ErrNotFound)
+
+	// 支持前向引用（depends_on 指向声明在后面的权限）以及引用 status: disabled 的权限
+	const withGroupsYAML = `
+app:
+  app_code: shop
+  app_name: 商城
+permission_groups:
+  - group_code: orders
+    group_name: 订单分组
+    sort_order: 1
+  - group_code: unused
+    group_name: 闲置分组
+    sort_order: 2
+permissions:
+  - permission_code: orders:edit
+    permission_name: 编辑订单
+    group_code: orders
+    depends_on: [orders:view]
+  - permission_code: orders:view
+    permission_name: 查看订单
+    group_code: orders
+  - permission_code: orders:legacy
+    permission_name: 旧版依赖
+    status: disabled
+`
+	require.NoError(t, f.a.ImportYAML(ctx, strings.NewReader(withGroupsYAML), perm.ImportOptions{}))
+
+	// 仅调整分组、移除不再使用的分组及修改 depends_on（含引用禁用权限）：不需要 AllowDelete 且不递增 revision
+	revBefore := f.appRevision(t, "shop")
+	const metaOnlyChangedYAML = `
+app:
+  app_code: shop
+  app_name: 商城
+permission_groups:
+  - group_code: orders
+    group_name: 订单中心
+    sort_order: 10
+permissions:
+  - permission_code: orders:edit
+    permission_name: 编辑订单
+    depends_on: [orders:view, orders:legacy]
+  - permission_code: orders:view
+    permission_name: 查看订单
+    group_code: orders
+  - permission_code: orders:legacy
+    permission_name: 旧版依赖
+    status: disabled
+`
+	require.NoError(t, f.a.ImportYAML(ctx, strings.NewReader(metaOnlyChangedYAML), perm.ImportOptions{}))
+	require.Equal(t, revBefore, f.appRevision(t, "shop"))
+
+	// 视图层自动过滤已禁用依赖，GetPermission 保留完整原始依赖
+	editPerm, err := f.a.GetPermission(ctx, "shop", "orders:edit")
+	require.NoError(t, err)
+	require.Equal(t, []string{"orders:legacy", "orders:view"}, editPerm.DependsOn)
+
+	groupView, err := f.a.GetPermissionGroupView(ctx, "shop")
+	require.NoError(t, err)
+	require.Len(t, groupView, 2)
+	require.Equal(t, "", groupView[1].GroupCode)
+	require.Len(t, groupView[1].Permissions, 1)
+	require.Equal(t, []string{"orders:view"}, groupView[1].Permissions[0].DependsOn)
+
+	groups, err := f.a.ListPermissionGroups(ctx, "shop")
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Equal(t, "订单中心", groups[0].GroupName)
+
+	// 批量同时更新多条权限（一条清空 depends_on，一条写入 depends_on），覆盖 CASE WHEN NULL / 非空分支
+	const batchUpdateDependsYAML = `
+app:
+  app_code: shop
+  app_name: 商城
+permission_groups:
+  - group_code: orders
+    group_name: 订单中心
+    sort_order: 10
+permissions:
+  - permission_code: orders:edit
+    permission_name: 编辑订单
+  - permission_code: orders:view
+    permission_name: 查看订单
+    group_code: orders
+    depends_on: [orders:edit]
+  - permission_code: orders:legacy
+    permission_name: 旧版依赖
+    status: disabled
+`
+	require.NoError(t, f.a.ImportYAML(ctx, strings.NewReader(batchUpdateDependsYAML), perm.ImportOptions{}))
+	require.Equal(t, revBefore, f.appRevision(t, "shop"))
+
+	editPerm, err = f.a.GetPermission(ctx, "shop", "orders:edit")
+	require.NoError(t, err)
+	require.Empty(t, editPerm.DependsOn)
+	viewPerm, err := f.a.GetPermission(ctx, "shop", "orders:view")
+	require.NoError(t, err)
+	require.Equal(t, []string{"orders:edit"}, viewPerm.DependsOn)
+
+	// 删除被依赖权限（orders:edit）后库内 orders:view 残留悬空 depends_on；
+	// ExportConfig 应自动剔除悬空依赖（但保留存在的禁用权限依赖），保证导出结果可直接 ImportConfig 幂等重导
+	require.NoError(t, f.a.UpdatePermission(ctx, "shop", perm.UpdatePermissionInput{
+		PermissionCode: "orders:view",
+		PermissionName: "查看订单",
+		GroupCode:      "orders",
+		DependsOn:      []string{"orders:edit", "orders:legacy"},
+	}))
+	require.NoError(t, f.a.DeletePermission(ctx, "shop", "orders:edit"))
+
+	exported, err := f.a.ExportConfig(ctx, "shop")
+	require.NoError(t, err)
+	var exportedView perm.PermissionConfig
+	for _, p := range exported.Permissions {
+		if p.PermissionCode == "orders:view" {
+			exportedView = p
+		}
+	}
+	require.Equal(t, []string{"orders:legacy"}, exportedView.DependsOn)
+	require.NoError(t, f.a.ImportConfig(ctx, exported, perm.ImportOptions{}))
+}
+
+func TestAppAdminImportMethods(t *testing.T) {
+	f := newFixture(t, nil)
+	shopAdmin := f.c.App("shop").Admin()
+	crmAdmin := f.c.App("crm").Admin()
+
+	// 1. AppAdmin.ImportYAML：app_code 一致时可自动创建新应用并导入
+	const crmYAML = `
+app:
+  app_code: crm
+  app_name: 客户系统
+permissions:
+  - permission_code: leads:view
+    permission_name: 查看线索
+`
+	require.NoError(t, crmAdmin.ImportYAML(ctx, strings.NewReader(crmYAML), perm.ImportOptions{}))
+	crmApp, err := crmAdmin.Get(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "客户系统", crmApp.AppName)
+
+	// 2. app_code 不一致（含其他应用或省略 app_code）时在开启 DB 事务前即报 ErrInvalid
+	f.proxy.resetCounts()
+	require.ErrorIs(t, shopAdmin.ImportYAML(ctx, strings.NewReader(crmYAML), perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, shopAdmin.ImportYAML(ctx, strings.NewReader("app:\n  app_name: 缺编码\n"), perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, shopAdmin.ImportJSON(ctx, strings.NewReader(`{"app":{"app_code":"crm","app_name":"客户系统"}}`), perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, shopAdmin.ImportConfig(ctx, perm.AppConfig{
+		App: perm.AppConfigInfo{AppCode: "crm", AppName: "客户系统"},
+	}, perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, shopAdmin.ImportConfig(ctx, perm.AppConfig{
+		App: perm.AppConfigInfo{AppName: "缺编码"},
+	}, perm.ImportOptions{}), perm.ErrInvalid)
+	require.Zero(t, f.proxy.txBegins.Load(), "mismatched app_code must fail before opening DB transaction")
+
+	// 3. AppAdmin 本身绑定非法 app_code 或 nil 接收者均返回 ErrInvalid
+	badAdmin := f.c.App("bad:code").Admin()
+	require.ErrorIs(t, badAdmin.ImportConfig(ctx, perm.AppConfig{
+		App: perm.AppConfigInfo{AppCode: "bad:code", AppName: "Bad"},
+	}, perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, badAdmin.ImportYAML(ctx, strings.NewReader(crmYAML), perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, badAdmin.ImportJSON(ctx, strings.NewReader(`{"app":{"app_code":"bad:code","app_name":"Bad"}}`), perm.ImportOptions{}), perm.ErrInvalid)
+	var nilAdmin *perm.AppAdmin
+	require.ErrorIs(t, nilAdmin.ImportConfig(ctx, perm.AppConfig{}, perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, nilAdmin.ImportYAML(ctx, strings.NewReader(crmYAML), perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, nilAdmin.ImportJSON(ctx, strings.NewReader(`{}`), perm.ImportOptions{}), perm.ErrInvalid)
+
+	// 4. AppAdmin.ImportJSON 与 AppAdmin.ImportConfig 正常导入及严格校验
+	require.ErrorIs(t, crmAdmin.ImportJSON(ctx, nil, perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, crmAdmin.ImportYAML(ctx, nil, perm.ImportOptions{}), perm.ErrInvalid)
+	require.ErrorIs(t, crmAdmin.ImportJSON(ctx, strings.NewReader(`{"app":{"app_code":"crm","app_name":"客户系统"},"unknown_field":1}`), perm.ImportOptions{}), perm.ErrInvalid)
+
+	var jsonBuf bytes.Buffer
+	require.NoError(t, crmAdmin.ExportJSON(ctx, &jsonBuf))
+	require.NoError(t, crmAdmin.ImportJSON(ctx, &jsonBuf, perm.ImportOptions{}))
+
+	cfg, err := crmAdmin.ExportConfig(ctx)
+	require.NoError(t, err)
+	cfg.App.AppName = "CRM v2"
+	require.NoError(t, crmAdmin.ImportConfig(ctx, cfg, perm.ImportOptions{}))
+	crmApp, err = crmAdmin.Get(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "CRM v2", crmApp.AppName)
 }

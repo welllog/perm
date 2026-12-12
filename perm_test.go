@@ -388,19 +388,15 @@ func TestUniqueSortedAndInPlace(t *testing.T) {
 
 func TestBuildExportYAMLHandlesOrphansAndCycles(t *testing.T) {
 	perms := []Permission{
-		{PermissionCode: "orphan", PermissionName: "孤儿", ParentCode: "missing", Status: Enabled, SortOrder: 1},
-		{PermissionCode: "cyc_a", PermissionName: "环A", ParentCode: "cyc_b", Status: Enabled, SortOrder: 2},
-		{PermissionCode: "cyc_b", PermissionName: "环B", ParentCode: "cyc_a", Status: Enabled, SortOrder: 3},
+		{PermissionCode: "p_a", PermissionName: "权限A", GroupCode: "g1", DependsOn: []string{"p_b"}, Status: Enabled, SortOrder: 1},
+		{PermissionCode: "p_b", PermissionName: "权限B", Status: Enabled, SortOrder: 2},
 	}
 	exportedPerms, err := buildExportPermissions(perms, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(exportedPerms) != 2 || exportedPerms[0].PermissionCode != "orphan" || exportedPerms[1].PermissionCode != "cyc_a" {
+	if len(exportedPerms) != 2 || exportedPerms[0].PermissionCode != "p_a" || exportedPerms[0].GroupCode != "g1" || !slices.Equal(exportedPerms[0].DependsOn, []string{"p_b"}) {
 		t.Fatalf("unexpected exported perms: %+v", exportedPerms)
-	}
-	if len(exportedPerms[1].Children) != 1 || exportedPerms[1].Children[0].PermissionCode != "cyc_b" {
-		t.Fatalf("unexpected cycle children: %+v", exportedPerms[1].Children)
 	}
 
 	menus := []Menu{
@@ -427,8 +423,8 @@ func TestSchemaSQLAndSplitStatements(t *testing.T) {
 			t.Fatalf("SchemaSQL(%s) failed: %v", d, err)
 		}
 		stmts := splitSQLStatements(raw)
-		if len(stmts) < 13 {
-			t.Fatalf("SchemaSQL(%s) expected >=13 statements, got %d", d, len(stmts))
+		if len(stmts) < 14 {
+			t.Fatalf("SchemaSQL(%s) expected >=14 statements, got %d", d, len(stmts))
 		}
 	}
 	if _, err := SchemaSQL(Dialect("unknown")); !errors.Is(err, ErrInvalid) {
@@ -1075,10 +1071,11 @@ func TestCascadeDeleteGlobalTableOrder(t *testing.T) {
 		"auth_data_rule":            7,
 		"auth_grant_field_rule":     8,
 		"auth_permission":           9,
-		"auth_user_role":            10,
-		"auth_role":                 11,
-		"auth_subject_type":         12,
-		"auth_app":                  13,
+		"auth_permission_group":     10,
+		"auth_user_role":            11,
+		"auth_role":                 12,
+		"auth_subject_type":         13,
+		"auth_app":                  14,
 	}
 
 	extractDeletedTables := func(queries []string) []string {

@@ -3,6 +3,7 @@ package perm
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -11,18 +12,63 @@ import (
 )
 
 const (
-	permSelectCols     = "app_code, permission_code, permission_name, description, parent_code, sort_order, status, created_at, updated_at"
-	resourceSelectCols = "app_code, permission_code, resource_type, resource_key, description, meta_info, status, created_at, updated_at"
-	menuSelectCols     = "app_code, parent_code, menu_code, menu_name, sort_order, is_public, meta, status, created_at, updated_at"
-	dataRuleSelectCols = "app_code, rule_code, rule_name, scope_type, expression_type, expression, description, status, created_at, updated_at"
+	permGroupSelectCols = "app_code, group_code, group_name, description, sort_order, created_at, updated_at"
+	permSelectCols      = "app_code, permission_code, permission_name, description, group_code, depends_on, sort_order, status, created_at, updated_at"
+	resourceSelectCols  = "app_code, permission_code, resource_type, resource_key, description, meta_info, status, created_at, updated_at"
+	menuSelectCols      = "app_code, parent_code, menu_code, menu_name, sort_order, is_public, meta, status, created_at, updated_at"
+	dataRuleSelectCols  = "app_code, rule_code, rule_name, scope_type, expression_type, expression, description, status, created_at, updated_at"
 )
 
-func (r *sqlRepo) scanPermission(s rowScanner) (Permission, error) {
-	var item Permission
+func (r *sqlRepo) scanPermissionGroup(s rowScanner) (PermissionGroup, error) {
+	var item PermissionGroup
 	createdAt, updated := r.newSQLTime(), r.newSQLTime()
-	if err := s.Scan(&item.AppCode, &item.PermissionCode, &item.PermissionName, &item.Description, &item.ParentCode, &item.SortOrder, &item.Status, &createdAt, &updated); err != nil {
+	if err := s.Scan(&item.AppCode, &item.GroupCode, &item.GroupName, &item.Description, &item.SortOrder, &createdAt, &updated); err != nil {
+		return PermissionGroup{}, err
+	}
+	item.CreatedAt = createdAt.Time
+	item.UpdatedAt = updated.Time
+	return item, nil
+}
+
+func encodeDependsOn(deps []string) any {
+	if len(deps) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(deps)
+	if err != nil {
+		return nil
+	}
+	return string(raw)
+}
+
+func decodeDependsOn(raw sql.NullString) ([]string, error) {
+	if !raw.Valid || raw.String == "" {
+		return nil, nil
+	}
+	var deps []string
+	if err := json.Unmarshal([]byte(raw.String), &deps); err != nil {
+		return nil, err
+	}
+	if len(deps) == 0 {
+		return nil, nil
+	}
+	return deps, nil
+}
+
+func (r *sqlRepo) scanPermission(s rowScanner) (Permission, error) {
+	var (
+		item       Permission
+		dependsStr sql.NullString
+	)
+	createdAt, updated := r.newSQLTime(), r.newSQLTime()
+	if err := s.Scan(&item.AppCode, &item.PermissionCode, &item.PermissionName, &item.Description, &item.GroupCode, &dependsStr, &item.SortOrder, &item.Status, &createdAt, &updated); err != nil {
 		return Permission{}, err
 	}
+	deps, err := decodeDependsOn(dependsStr)
+	if err != nil {
+		return Permission{}, err
+	}
+	item.DependsOn = deps
 	item.CreatedAt = createdAt.Time
 	item.UpdatedAt = updated.Time
 	return item, nil
@@ -140,34 +186,91 @@ func (r *sqlRepo) ListPermissionUIDsByCodes(ctx context.Context, appCode string,
 	return result, nil
 }
 
-func (r *sqlRepo) HasChildPermissions(ctx context.Context, appCode, permCode string) (bool, error) {
-	return r.exists(ctx,
-		"SELECT 1 FROM auth_permission WHERE app_code = ? AND parent_code = ? AND permission_code <> ? LIMIT 1",
-		appCode, permCode, permCode,
+func (r *sqlRepo) GetPermissionGroup(ctx context.Context, appCode, groupCode string) (PermissionGroup, error) {
+	item, err := r.scanPermissionGroup(r.queryRow(ctx,
+		"SELECT "+permGroupSelectCols+" FROM auth_permission_group WHERE app_code = ? AND group_code = ?",
+		appCode, groupCode,
+	))
+	if err != nil {
+		return PermissionGroup{}, translateReadErr(err)
+	}
+	return item, nil
+}
+
+func (r *sqlRepo) ListPermissionGroups(ctx context.Context, appCode string) ([]PermissionGroup, error) {
+	return querySlice(ctx, r,
+		"SELECT "+permGroupSelectCols+" FROM auth_permission_group WHERE app_code = ? ORDER BY sort_order ASC, group_code ASC",
+		[]any{appCode},
+		r.scanPermissionGroup,
 	)
 }
 
-func (r *sqlRepo) ListPermissionParents(ctx context.Context, appCode string) (map[string]string, error) {
-	return r.queryStringMap(ctx,
-		"SELECT permission_code, parent_code FROM auth_permission WHERE app_code = ?",
-		appCode,
+func (r *sqlRepo) ListExistingPermissionGroupCodes(ctx context.Context, appCode string, groupCodes []string) (map[string]bool, error) {
+	return r.listExistingCodes(ctx, "auth_permission_group", "group_code", appCode, groupCodes)
+}
+
+func (t *sqlTxStore) CreatePermissionGroup(ctx context.Context, appCode string, input CreatePermissionGroupInput) error {
+	now := t.now()
+	_, err := t.exec(ctx,
+		"INSERT INTO auth_permission_group (app_code, group_code, group_name, description, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		appCode, input.GroupCode, input.GroupName, input.Description, input.SortOrder, now, now,
 	)
+	return translateWriteErr(err)
+}
+
+func (t *sqlTxStore) UpdatePermissionGroup(ctx context.Context, appCode string, input UpdatePermissionGroupInput) error {
+	_, err := t.exec(ctx,
+		"UPDATE auth_permission_group SET group_name = ?, description = ?, sort_order = ?, updated_at = ? WHERE app_code = ? AND group_code = ?",
+		input.GroupName, input.Description, input.SortOrder, t.now(), appCode, input.GroupCode,
+	)
+	return translateWriteErr(err)
+}
+
+func (t *sqlTxStore) UpsertPermissionGroups(ctx context.Context, appCode string, inputs []CreatePermissionGroupInput) error {
+	dedup := dedupLastBy(inputs, func(in CreatePermissionGroupInput) string { return in.GroupCode })
+	cols := []string{"app_code", "group_code", "group_name", "description", "sort_order", "created_at", "updated_at"}
+	conflictCols := []string{"app_code", "group_code"}
+	updateCols := []string{"group_name", "description", "sort_order", "updated_at"}
+	now := t.now()
+	return batchWriteRows(ctx, t, dedup, len(cols),
+		func(n int) string {
+			return t.dialect.buildUpsertSQL("auth_permission_group", cols, conflictCols, updateCols, n)
+		},
+		func(args []any, item CreatePermissionGroupInput) []any {
+			return append(args, appCode, item.GroupCode, item.GroupName, item.Description, item.SortOrder, now, now)
+		},
+	)
+}
+
+func (t *sqlTxStore) DeletePermissionGroups(ctx context.Context, appCode string, groupCodes []string) error {
+	uniqueCodes := slicez.Unique(nil, groupCodes)
+	now := t.now()
+	if err := slicez.ChunkProcess(uniqueCodes, queryBatchSize, func(batch []string) error {
+		wb := newWhereBuilder(1 + len(batch))
+		wb.eq("app_code", appCode).inStrings("group_code", batch)
+		args := append([]any{now}, wb.args...)
+		_, err := t.exec(ctx, "UPDATE auth_permission SET group_code = '', updated_at = ?"+wb.clause(), args...)
+		return err
+	}); err != nil {
+		return err
+	}
+	return t.deleteByAppAndCodes(ctx, []string{"auth_permission_group"}, appCode, "group_code", uniqueCodes)
 }
 
 func (t *sqlTxStore) CreatePermissions(ctx context.Context, perms []newPermission) error {
-	cols := []string{"app_code", "permission_code", "permission_name", "description", "parent_code", "sort_order", "status", "perm_uid", "created_at", "updated_at"}
+	cols := []string{"app_code", "permission_code", "permission_name", "description", "group_code", "depends_on", "sort_order", "status", "perm_uid", "created_at", "updated_at"}
 	now := t.now()
 	return batchWriteRows(ctx, t, perms, len(cols),
 		func(n int) string { return buildInsertSQL("auth_permission", cols, n) },
 		func(args []any, item newPermission) []any {
-			return append(args, item.AppCode, item.PermissionCode, item.PermissionName, item.Description, item.ParentCode, item.SortOrder, item.Status, item.PermUID, now, now)
+			return append(args, item.AppCode, item.PermissionCode, item.PermissionName, item.Description, item.GroupCode, encodeDependsOn(item.DependsOn), item.SortOrder, item.Status, item.PermUID, now, now)
 		},
 	)
 }
 
 func (t *sqlTxStore) UpdatePermission(ctx context.Context, appCode string, input UpdatePermissionInput) error {
-	sets := []string{"permission_name = ?", "description = ?", "parent_code = ?", "sort_order = ?"}
-	args := []any{input.PermissionName, input.Description, input.ParentCode, input.SortOrder}
+	sets := []string{"permission_name = ?", "description = ?", "group_code = ?", "depends_on = ?", "sort_order = ?"}
+	args := []any{input.PermissionName, input.Description, input.GroupCode, encodeDependsOn(input.DependsOn), input.SortOrder}
 	if input.Status != "" {
 		sets = append(sets, "status = ?")
 		args = append(args, input.Status)
@@ -185,7 +288,7 @@ func (t *sqlTxStore) UpdatePermissions(ctx context.Context, appCode string, inpu
 	}
 
 	castIntExpr := t.dialect.castIntExpr()
-	colNames := []string{"permission_name", "description", "parent_code", "sort_order", "status"}
+	colNames := []string{"permission_name", "description", "group_code", "depends_on", "sort_order", "status"}
 	now := t.now()
 	return slicez.ChunkProcess(dedup, updateCaseBatchSize, func(batch []UpdatePermissionInput) error {
 		cb := newCaseUpdateBuilder("auth_permission", "permission_code", colNames, len(batch))
@@ -194,12 +297,17 @@ func (t *sqlTxStore) UpdatePermissions(ctx context.Context, appCode string, inpu
 			cb.addKey(code)
 			cb.whenVal(0, code, item.PermissionName)
 			cb.whenVal(1, code, item.Description)
-			cb.whenVal(2, code, item.ParentCode)
-			cb.whenExpr(3, code, castIntExpr, item.SortOrder)
-			if item.Status == "" {
-				cb.whenExpr(4, code, "status")
+			cb.whenVal(2, code, item.GroupCode)
+			if encoded := encodeDependsOn(item.DependsOn); encoded == nil {
+				cb.whenExpr(3, code, "NULL")
 			} else {
-				cb.whenVal(4, code, item.Status)
+				cb.whenVal(3, code, encoded)
+			}
+			cb.whenExpr(4, code, castIntExpr, item.SortOrder)
+			if item.Status == "" {
+				cb.whenExpr(5, code, "status")
+			} else {
+				cb.whenVal(5, code, item.Status)
 			}
 		}
 		wb := newWhereBuilder(1 + len(batch))
@@ -208,14 +316,6 @@ func (t *sqlTxStore) UpdatePermissions(ctx context.Context, appCode string, inpu
 		_, err := t.exec(ctx, query, args...)
 		return translateWriteErr(err)
 	})
-}
-
-func (t *sqlTxStore) MovePermission(ctx context.Context, appCode, permCode, parentCode string, sortOrder int) error {
-	_, err := t.exec(ctx,
-		"UPDATE auth_permission SET parent_code = ?, sort_order = ?, updated_at = ? WHERE app_code = ? AND permission_code = ?",
-		parentCode, sortOrder, t.now(), appCode, permCode,
-	)
-	return err
 }
 
 func (t *sqlTxStore) UpdatePermissionStatus(ctx context.Context, appCode, permCode string, status Status) error {

@@ -48,22 +48,27 @@ func TestAdminUpdatesAndLists(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "new", app.AppName)
 
-	f.permission(t, "root", "")
-	f.permission(t, "child", "root")
+	require.NoError(t, f.a.CreatePermissionGroup(ctx, "shop", perm.CreatePermissionGroupInput{
+		GroupCode: "orders",
+		GroupName: "订单分组",
+		SortOrder: 1,
+	}))
+	f.permission(t, "root", "orders")
+	f.permission(t, "child", "orders")
 	require.NoError(t, f.a.UpdatePermission(ctx, "shop", perm.UpdatePermissionInput{
 		PermissionCode: "child",
 		PermissionName: "new child",
-		ParentCode:     "root",
+		GroupCode:      "orders",
 		SortOrder:      5,
 	}))
 	require.NoError(t, f.a.SetPermissionStatus(ctx, "shop", "root", perm.Disabled))
 
-	tree, err := f.a.GetPermissionTree(ctx, "shop")
+	groupView, err := f.a.GetPermissionGroupView(ctx, "shop")
 	require.NoError(t, err)
-	require.Len(t, tree, 1)
-	require.Equal(t, "child", tree[0].PermissionCode)
-
-	require.NoError(t, f.a.MovePermission(ctx, "shop", "child", "", 1))
+	require.Len(t, groupView, 1)
+	require.Equal(t, "orders", groupView[0].GroupCode)
+	require.Len(t, groupView[0].Permissions, 1)
+	require.Equal(t, "child", groupView[0].Permissions[0].PermissionCode)
 	f.rule(t, "stores", perm.In)
 	require.NoError(t, f.a.UpdateDataRule(ctx, "shop", perm.UpdateDataRuleInput{
 		RuleCode: "stores",
@@ -898,14 +903,13 @@ func TestAdminParentCodeAndKeywordPrecheck(t *testing.T) {
 		require.ErrorIs(t, f.a.CreatePermission(ctx, "shop", perm.CreatePermissionInput{
 			PermissionCode: "p1",
 			PermissionName: "P1",
-			ParentCode:     bp,
+			GroupCode:      bp,
 		}), perm.ErrInvalid)
 		require.ErrorIs(t, f.a.UpdatePermission(ctx, "shop", perm.UpdatePermissionInput{
 			PermissionCode: "p1",
 			PermissionName: "P1",
-			ParentCode:     bp,
+			GroupCode:      bp,
 		}), perm.ErrInvalid)
-		require.ErrorIs(t, f.a.MovePermission(ctx, "shop", "p1", bp, 1), perm.ErrInvalid)
 		require.ErrorIs(t, f.a.CreateMenu(ctx, "shop", perm.CreateMenuInput{
 			MenuCode:   "m1",
 			MenuName:   "M1",
@@ -1064,78 +1068,60 @@ func TestTreeParentValidationSingleQueryAndSkipUnchanged(t *testing.T) {
 		return out
 	}
 
-	f.permission(t, "p1", "")
-	f.permission(t, "p2", "p1")
-	f.permission(t, "p3", "p2")
-	f.permission(t, "p4", "p3")
-	f.permission(t, "p5", "p4")
+	require.NoError(t, f.a.CreatePermissionGroup(ctx, "shop", perm.CreatePermissionGroupInput{
+		GroupCode: "g1",
+		GroupName: "分组1",
+	}))
+	require.NoError(t, f.a.CreatePermissionGroup(ctx, "shop", perm.CreatePermissionGroupInput{
+		GroupCode: "g2",
+		GroupName: "分组2",
+	}))
 
 	f.proxy.resetCounts()
 	require.NoError(t, f.a.CreatePermission(ctx, "shop", perm.CreatePermissionInput{
-		PermissionCode: "p6",
-		PermissionName: "p6",
-		ParentCode:     "p5",
+		PermissionCode: "p1",
+		PermissionName: "p1",
+		GroupCode:      "g1",
 	}))
-	permSelects := selectQueriesFor("auth_permission")
-	require.Len(t, permSelects, 1)
-	require.Contains(t, permSelects[0], "permission_code, parent_code")
+	groupSelects := selectQueriesFor("auth_permission_group")
+	require.Len(t, groupSelects, 1)
 
 	f.proxy.resetCounts()
 	require.NoError(t, f.a.CreatePermissions(ctx, "shop", []perm.CreatePermissionInput{
 		{PermissionCode: "b1", PermissionName: "b1"},
-		{PermissionCode: "b2", PermissionName: "b2", ParentCode: "b1"},
+		{PermissionCode: "b2", PermissionName: "b2"},
 	}))
-	require.Empty(t, selectQueriesFor("auth_permission"))
+	require.Empty(t, selectQueriesFor("auth_permission_group"))
 
 	f.proxy.resetCounts()
 	require.NoError(t, f.a.CreatePermissions(ctx, "shop", []perm.CreatePermissionInput{
-		{PermissionCode: "b3", PermissionName: "b3", ParentCode: "p6"},
-		{PermissionCode: "b4", PermissionName: "b4", ParentCode: "b3"},
+		{PermissionCode: "b3", PermissionName: "b3", GroupCode: "g1"},
+		{PermissionCode: "b4", PermissionName: "b4", GroupCode: "g2"},
 	}))
-	permSelects = selectQueriesFor("auth_permission")
-	require.Len(t, permSelects, 1)
-	require.Contains(t, permSelects[0], "permission_code, parent_code")
+	groupSelects = selectQueriesFor("auth_permission_group")
+	require.Len(t, groupSelects, 1)
 
 	f.proxy.resetCounts()
 	require.NoError(t, f.a.UpdatePermission(ctx, "shop", perm.UpdatePermissionInput{
-		PermissionCode: "p6",
-		PermissionName: "p6-renamed",
-		ParentCode:     "p5",
+		PermissionCode: "p1",
+		PermissionName: "p1-renamed",
+		GroupCode:      "g1",
 	}))
-	permSelects = selectQueriesFor("auth_permission")
+	permSelects := selectQueriesFor("auth_permission")
 	require.Len(t, permSelects, 1)
 	require.Contains(t, permSelects[0], "permission_code = ?")
+	require.Empty(t, selectQueriesFor("auth_permission_group"))
 
 	f.proxy.resetCounts()
 	require.NoError(t, f.a.UpdatePermission(ctx, "shop", perm.UpdatePermissionInput{
-		PermissionCode: "p6",
-		PermissionName: "p6-renamed",
-		ParentCode:     "p5",
+		PermissionCode: "p1",
+		PermissionName: "p1-renamed",
+		GroupCode:      "g1",
 	}))
 	permSelects = selectQueriesFor("auth_permission")
 	require.Len(t, permSelects, 1)
 	require.Contains(t, permSelects[0], "permission_code = ?")
 	require.Zero(t, f.proxy.totalWrites.Load())
-
-	f.proxy.resetCounts()
-	require.NoError(t, f.a.MovePermission(ctx, "shop", "p6", "p5", 0))
-	permSelects = selectQueriesFor("auth_permission")
-	require.Len(t, permSelects, 1)
-	require.Contains(t, permSelects[0], "permission_code = ?")
-	require.Zero(t, f.proxy.totalWrites.Load())
-
-	f.proxy.resetCounts()
-	require.NoError(t, f.a.MovePermission(ctx, "shop", "p6", "p5", 7))
-	permSelects = selectQueriesFor("auth_permission")
-	require.Len(t, permSelects, 1)
-	require.Contains(t, permSelects[0], "permission_code = ?")
-
-	f.proxy.resetCounts()
-	require.NoError(t, f.a.MovePermission(ctx, "shop", "b1", "p6", 1))
-	permSelects = selectQueriesFor("auth_permission")
-	require.Len(t, permSelects, 2)
-	require.Contains(t, permSelects[0], "permission_code = ?")
-	require.Contains(t, permSelects[1], "permission_code, parent_code")
 
 	f.menu(t, "m1", "")
 	f.menu(t, "m2", "m1")
@@ -1180,10 +1166,369 @@ func TestTreeParentValidationSingleQueryAndSkipUnchanged(t *testing.T) {
 		MenuCode: "m_bad", MenuName: "m_bad", ParentCode: "no_such_menu",
 	}), perm.ErrNotFound)
 	require.ErrorIs(t, f.a.CreatePermission(ctx, "shop", perm.CreatePermissionInput{
-		PermissionCode: "p_bad", PermissionName: "p_bad", ParentCode: "no_such_perm",
+		PermissionCode: "p_bad", PermissionName: "p_bad", GroupCode: "no_such_group",
 	}), perm.ErrNotFound)
 	require.ErrorIs(t, f.a.MoveMenu(ctx, "shop", "m1", "m6", 0), perm.ErrInvalid)
 	require.ErrorIs(t, f.a.MoveMenu(ctx, "shop", "m1", "m1", 0), perm.ErrInvalid)
-	require.ErrorIs(t, f.a.MovePermission(ctx, "shop", "p1", "p6", 0), perm.ErrInvalid)
-	require.ErrorIs(t, f.a.MovePermission(ctx, "shop", "p1", "p1", 0), perm.ErrInvalid)
+}
+
+func TestPermissionGroupsAndViews(t *testing.T) {
+	f := newFixture(t, newCache())
+	appAdmin := f.c.App("shop").Admin()
+
+	revBefore := f.appRevision(t, "shop")
+	require.NoError(t, appAdmin.CreatePermissionGroup(ctx, perm.CreatePermissionGroupInput{
+		GroupCode:   "g_order",
+		GroupName:   "订单分组",
+		Description: "订单相关权限",
+		SortOrder:   10,
+	}))
+	require.NoError(t, appAdmin.CreatePermissionGroup(ctx, perm.CreatePermissionGroupInput{
+		GroupCode: "g_empty",
+		GroupName: "空分组",
+		SortOrder: 5,
+	}))
+	require.NoError(t, appAdmin.CreatePermissionGroup(ctx, perm.CreatePermissionGroupInput{
+		GroupCode: "g_sys",
+		GroupName: "系统分组",
+		SortOrder: 20,
+	}))
+	require.ErrorIs(t, appAdmin.CreatePermissionGroup(ctx, perm.CreatePermissionGroupInput{
+		GroupCode: "g_order",
+		GroupName: "重复",
+	}), perm.ErrAlreadyExists)
+
+	grp, err := appAdmin.GetPermissionGroup(ctx, "g_order")
+	require.NoError(t, err)
+	require.Equal(t, "订单分组", grp.GroupName)
+	require.Equal(t, "订单相关权限", grp.Description)
+	require.Equal(t, 10, grp.SortOrder)
+
+	groups, err := appAdmin.ListPermissionGroups(ctx)
+	require.NoError(t, err)
+	require.Len(t, groups, 3)
+	require.Equal(t, []string{"g_empty", "g_order", "g_sys"}, []string{groups[0].GroupCode, groups[1].GroupCode, groups[2].GroupCode})
+
+	require.NoError(t, appAdmin.UpdatePermissionGroup(ctx, perm.UpdatePermissionGroupInput{
+		GroupCode:   "g_order",
+		GroupName:   "订单中心",
+		Description: "新描述",
+		SortOrder:   1,
+	}))
+	require.Equal(t, revBefore, f.appRevision(t, "shop"))
+
+	// 创建权限：存在分组校验
+	require.ErrorIs(t, f.a.CreatePermission(ctx, "shop", perm.CreatePermissionInput{
+		PermissionCode: "bad_perm",
+		PermissionName: "非法分组",
+		GroupCode:      "no_such_group",
+	}), perm.ErrNotFound)
+
+	require.NoError(t, f.a.CreatePermissions(ctx, "shop", []perm.CreatePermissionInput{
+		{PermissionCode: "orders", PermissionName: "订单查看", Description: "查看订单列表与详情", GroupCode: "g_order", SortOrder: 1},
+		{PermissionCode: "orders:edit", PermissionName: "订单编辑", Description: "修改订单状态", GroupCode: "g_order", DependsOn: []string{"orders", "orders:off", "ghost:dep"}, SortOrder: 2},
+		{PermissionCode: "orders:off", PermissionName: "停用权限", GroupCode: "g_order", Status: perm.Disabled, SortOrder: 3},
+		{PermissionCode: "sys:cfg", PermissionName: "系统配置", Description: "维护系统参数", GroupCode: "g_sys", SortOrder: 1},
+		{PermissionCode: "global:ping", PermissionName: "全局探活", Description: "健康检查", SortOrder: 1},
+	}))
+
+	// 两级分组视图：跳过空分组和停用权限，按 (sort_order, group_code) 排序，未分组归入末尾 ""，
+	// 且自动过滤 DependsOn 中已禁用或不存在的依赖项
+	groupView, err := appAdmin.GetPermissionGroupView(ctx)
+	require.NoError(t, err)
+	require.Len(t, groupView, 3)
+	require.Equal(t, "g_order", groupView[0].GroupCode)
+	require.Equal(t, "订单中心", groupView[0].GroupName)
+	require.Len(t, groupView[0].Permissions, 2)
+	require.Equal(t, []string{"orders", "orders:edit"}, []string{groupView[0].Permissions[0].PermissionCode, groupView[0].Permissions[1].PermissionCode})
+	require.Equal(t, []string{"orders"}, groupView[0].Permissions[1].DependsOn)
+	// GetPermission 仍保留原始完整 DependsOn（供配置编辑页使用）
+	rawEdit, err := appAdmin.GetPermission(ctx, "orders:edit")
+	require.NoError(t, err)
+	require.Equal(t, []string{"ghost:dep", "orders", "orders:off"}, rawEdit.DependsOn)
+	require.Equal(t, "g_sys", groupView[1].GroupCode)
+	require.Len(t, groupView[1].Permissions, 1)
+	require.Equal(t, "", groupView[2].GroupCode)
+	require.Equal(t, "", groupView[2].GroupName)
+	require.Len(t, groupView[2].Permissions, 1)
+	require.Equal(t, "global:ping", groupView[2].Permissions[0].PermissionCode)
+
+	// 删除分组：清空下属权限 group_code 且不递增 revision
+	revBefore = f.appRevision(t, "shop")
+	require.NoError(t, appAdmin.DeletePermissionGroup(ctx, "g_sys"))
+	require.Equal(t, revBefore, f.appRevision(t, "shop"))
+	_, err = appAdmin.GetPermissionGroup(ctx, "g_sys")
+	require.ErrorIs(t, err, perm.ErrNotFound)
+
+	groupView, err = appAdmin.GetPermissionGroupView(ctx)
+	require.NoError(t, err)
+	require.Len(t, groupView, 2)
+	require.Equal(t, "", groupView[1].GroupCode)
+	require.Len(t, groupView[1].Permissions, 2)
+
+	// 多级菜单权限树：同名菜单与权限、同一权限挂多个菜单、公共菜单裁枝、空/停用菜单裁枝、未挂载权限放一级
+	require.NoError(t, f.a.CreateMenu(ctx, "shop", perm.CreateMenuInput{
+		MenuCode:  "pub_leaf",
+		MenuName:  "公共页",
+		IsPublic:  true,
+		SortOrder: 1,
+	}))
+	require.NoError(t, f.a.CreateMenu(ctx, "shop", perm.CreateMenuInput{
+		MenuCode:  "pub_dir",
+		MenuName:  "公共目录",
+		IsPublic:  true,
+		SortOrder: 2,
+	}))
+	require.NoError(t, f.a.CreateMenu(ctx, "shop", perm.CreateMenuInput{
+		MenuCode:   "orders",
+		ParentCode: "pub_dir",
+		MenuName:   "订单菜单",
+		SortOrder:  1,
+	}))
+	require.NoError(t, f.a.CreateMenu(ctx, "shop", perm.CreateMenuInput{
+		MenuCode:  "audit_menu",
+		MenuName:  "审计菜单",
+		SortOrder: 3,
+	}))
+	require.NoError(t, f.a.CreateMenu(ctx, "shop", perm.CreateMenuInput{
+		MenuCode:  "empty_menu",
+		MenuName:  "空菜单",
+		SortOrder: 4,
+	}))
+	require.NoError(t, f.a.CreateMenu(ctx, "shop", perm.CreateMenuInput{
+		MenuCode:  "off_menu",
+		MenuName:  "停用菜单",
+		Status:    perm.Disabled,
+		SortOrder: 5,
+	}))
+
+	// 即使公共菜单绑定了权限，多级树中也不会把权限挂在公共菜单下
+	require.NoError(t, f.a.SetMenuPermissions(ctx, "shop", "pub_leaf", []string{"global:ping"}))
+	require.NoError(t, f.a.SetMenuPermissions(ctx, "shop", "orders", []string{"orders", "orders:edit", "orders:off"}))
+	require.NoError(t, f.a.SetMenuPermissions(ctx, "shop", "audit_menu", []string{"orders"}))
+	require.NoError(t, f.a.SetMenuPermissions(ctx, "shop", "off_menu", []string{"sys:cfg"}))
+
+	tree, err := appAdmin.GetMenuPermissionTree(ctx)
+	require.NoError(t, err)
+	// 根节点应包含: pub_dir (因包含非公共子菜单 orders 而保留), audit_menu, 以及未挂入任何保留菜单的一级权限 global:ping 和 sys:cfg
+	require.Len(t, tree, 4)
+
+	require.Equal(t, "menu/pub_dir", tree[0].Key)
+	require.Equal(t, perm.MenuPermissionNodeMenu, tree[0].Type)
+	require.Equal(t, "pub_dir", tree[0].Code)
+	require.Empty(t, tree[0].Description)
+	require.Len(t, tree[0].Children, 1)
+
+	orderMenu := tree[0].Children[0]
+	require.Equal(t, "menu/orders", orderMenu.Key)
+	require.Equal(t, perm.MenuPermissionNodeMenu, orderMenu.Type)
+	require.Equal(t, "orders", orderMenu.Code)
+	require.Len(t, orderMenu.Children, 2)
+	require.Equal(t, "perm/orders/orders", orderMenu.Children[0].Key)
+	require.Equal(t, perm.MenuPermissionNodePermission, orderMenu.Children[0].Type)
+	require.Equal(t, "orders", orderMenu.Children[0].Code)
+	require.Equal(t, "查看订单列表与详情", orderMenu.Children[0].Description)
+	require.Equal(t, "perm/orders/orders:edit", orderMenu.Children[1].Key)
+	require.Equal(t, "修改订单状态", orderMenu.Children[1].Description)
+	require.Equal(t, []string{"orders"}, orderMenu.Children[1].DependsOn)
+
+	require.Equal(t, "menu/audit_menu", tree[1].Key)
+	require.Len(t, tree[1].Children, 1)
+	require.Equal(t, "perm/audit_menu/orders", tree[1].Children[0].Key)
+	require.Equal(t, "orders", tree[1].Children[0].Code)
+	require.Equal(t, "查看订单列表与详情", tree[1].Children[0].Description)
+
+	require.Equal(t, "perm//global:ping", tree[2].Key)
+	require.Equal(t, perm.MenuPermissionNodePermission, tree[2].Type)
+	require.Equal(t, "global:ping", tree[2].Code)
+	require.Equal(t, "健康检查", tree[2].Description)
+	require.Equal(t, "perm//sys:cfg", tree[3].Key)
+	require.Equal(t, "sys:cfg", tree[3].Code)
+	require.Equal(t, "维护系统参数", tree[3].Description)
+}
+
+func TestMenuPermissionTreeKeyNoCollision(t *testing.T) {
+	f := newFixture(t, nil)
+	appAdmin := f.c.App("shop").Admin()
+
+	// 覆盖冒号、斜杠、百分号边界：
+	// - menu "sys" + perm "users:view" vs menu "sys:users" + perm "view"
+	// - menu "a" + perm "b/c" vs menu "a/b" + perm "c"
+	// - menu "/foo" + perm "bar" vs 未挂载一级权限 "foo/bar"
+	// - menu "m%2Fn" + perm "x" vs menu "m/n" + perm "x"
+	require.NoError(t, appAdmin.CreatePermissions(ctx, []perm.CreatePermissionInput{
+		{PermissionCode: "users:view", PermissionName: "查看用户"},
+		{PermissionCode: "view", PermissionName: "查看"},
+		{PermissionCode: "b/c", PermissionName: "BC"},
+		{PermissionCode: "c", PermissionName: "C"},
+		{PermissionCode: "bar", PermissionName: "Bar"},
+		{PermissionCode: "foo/bar", PermissionName: "FooBar"},
+		{PermissionCode: "x", PermissionName: "X"},
+	}))
+	for i, code := range []string{"sys", "sys:users", "a", "a/b", "/foo", "m/n", "m%2Fn"} {
+		require.NoError(t, appAdmin.CreateMenu(ctx, perm.CreateMenuInput{
+			MenuCode:  code,
+			MenuName:  code,
+			SortOrder: i + 1,
+		}))
+	}
+	require.NoError(t, appAdmin.SetMenuPermissions(ctx, "sys", []string{"users:view"}))
+	require.NoError(t, appAdmin.SetMenuPermissions(ctx, "sys:users", []string{"view"}))
+	require.NoError(t, appAdmin.SetMenuPermissions(ctx, "a", []string{"b/c"}))
+	require.NoError(t, appAdmin.SetMenuPermissions(ctx, "a/b", []string{"c"}))
+	require.NoError(t, appAdmin.SetMenuPermissions(ctx, "/foo", []string{"bar"}))
+	require.NoError(t, appAdmin.SetMenuPermissions(ctx, "m/n", []string{"x"}))
+	require.NoError(t, appAdmin.SetMenuPermissions(ctx, "m%2Fn", []string{"x"}))
+
+	tree, err := appAdmin.GetMenuPermissionTree(ctx)
+	require.NoError(t, err)
+
+	keys := make(map[string]bool)
+	var walk func(nodes []*perm.MenuPermissionNode)
+	walk = func(nodes []*perm.MenuPermissionNode) {
+		for _, n := range nodes {
+			require.False(t, keys[n.Key], "duplicate node key: %s", n.Key)
+			keys[n.Key] = true
+			walk(n.Children)
+		}
+	}
+	walk(tree)
+
+	require.True(t, keys["perm/sys/users:view"])
+	require.True(t, keys["perm/sys:users/view"])
+	require.True(t, keys["perm/a/b/c"])
+	require.True(t, keys["perm/a%2Fb/c"])
+	require.True(t, keys["perm/%2Ffoo/bar"])
+	require.True(t, keys["perm//foo/bar"])
+	require.True(t, keys["perm/m%2Fn/x"])
+	require.True(t, keys["perm/m%252Fn/x"])
+}
+
+func TestPermissionDependsOnMetadata(t *testing.T) {
+	f := newFixture(t, nil)
+
+	// 校验基础卫生：自引用、非法编码、超上限
+	require.ErrorIs(t, f.a.CreatePermission(ctx, "shop", perm.CreatePermissionInput{
+		PermissionCode: "p1",
+		PermissionName: "P1",
+		DependsOn:      []string{"p1"},
+	}), perm.ErrInvalid)
+	require.ErrorIs(t, f.a.CreatePermission(ctx, "shop", perm.CreatePermissionInput{
+		PermissionCode: "p1",
+		PermissionName: "P1",
+		DependsOn:      []string{" bad "},
+	}), perm.ErrInvalid)
+	tooMany := make([]string, perm.MaxPermissionDependsOn+1)
+	for i := range tooMany {
+		tooMany[i] = "dep_" + strings.Repeat("a", 1) + string(rune('a'+i%26)) + string(rune('0'+i/26))
+	}
+	require.ErrorIs(t, f.a.CreatePermission(ctx, "shop", perm.CreatePermissionInput{
+		PermissionCode: "p1",
+		PermissionName: "P1",
+		DependsOn:      tooMany,
+	}), perm.ErrInvalid)
+
+	// 不校验依赖权限是否存在于 DB，自动去重排序
+	require.NoError(t, f.a.CreatePermission(ctx, "shop", perm.CreatePermissionInput{
+		PermissionCode: "orders:edit",
+		PermissionName: "编辑订单",
+		DependsOn:      []string{"orders:view", "ghost:perm", "orders:view"},
+	}))
+	f.permission(t, "orders:view", "")
+
+	perms, err := f.a.ListPermissions(ctx, "shop", true)
+	require.NoError(t, err)
+	var editPerm perm.Permission
+	for _, p := range perms {
+		if p.PermissionCode == "orders:edit" {
+			editPerm = p
+		}
+	}
+	require.Equal(t, []string{"ghost:perm", "orders:view"}, editPerm.DependsOn)
+
+	// 修改或清空 depends_on 不递增 revision
+	revBefore := f.appRevision(t, "shop")
+	require.NoError(t, f.a.UpdatePermission(ctx, "shop", perm.UpdatePermissionInput{
+		PermissionCode: "orders:edit",
+		PermissionName: "编辑订单",
+		DependsOn:      []string{"orders:view"},
+	}))
+	require.Equal(t, revBefore, f.appRevision(t, "shop"))
+
+	// 删除被依赖权限不受阻塞
+	require.NoError(t, f.a.DeletePermission(ctx, "shop", "orders:view"))
+
+	require.NoError(t, f.a.UpdatePermission(ctx, "shop", perm.UpdatePermissionInput{
+		PermissionCode: "orders:edit",
+		PermissionName: "编辑订单",
+		DependsOn:      nil,
+	}))
+	perms, err = f.a.ListPermissions(ctx, "shop", true)
+	require.NoError(t, err)
+	require.Len(t, perms, 1)
+	require.Empty(t, perms[0].DependsOn)
+}
+
+func TestPureAllowGrantAPIs(t *testing.T) {
+	f := newFixture(t, newCache())
+	appAdmin := f.c.App("shop").Admin()
+	f.role(t, "editor")
+	f.permission(t, "p1", "")
+	f.permission(t, "p2", "")
+	f.permission(t, "p3", "")
+
+	require.Equal(t, []perm.Grant{
+		{PermissionCode: "p1", Effect: perm.Allow},
+		{PermissionCode: "p2", Effect: perm.Allow},
+	}, perm.AllowGrants("p1", "p2"))
+	require.Equal(t, []perm.Grant{
+		{PermissionCode: "p3", Effect: perm.Deny},
+	}, perm.DenyGrants("p3"))
+
+	// 初始混有 DENY
+	require.NoError(t, f.a.SetPermissionGrants(ctx, "shop", perm.Role("editor"), []perm.Grant{
+		{PermissionCode: "p1", Effect: perm.Allow},
+		{PermissionCode: "p2", Effect: perm.Deny},
+	}))
+
+	// GetAllowPermissions 仅返回 ALLOW 项
+	allowed, err := appAdmin.GetAllowPermissions(ctx, perm.Role("editor"), false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"p1"}, allowed)
+
+	// AddAllowPermissions 会自动去重，并将已有的 DENY 覆盖为 ALLOW
+	require.NoError(t, appAdmin.AddAllowPermissions(ctx, perm.Role("editor"), []string{"p2", "p3", "p2"}))
+	allowed, err = appAdmin.GetAllowPermissions(ctx, perm.Role("editor"), false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"p1", "p2", "p3"}, allowed)
+
+	// 即使存量存在 DENY，SetAllowPermissions 也不拦截，自动去重并以纯 ALLOW 全量覆盖
+	require.NoError(t, appAdmin.AddPermissionGrants(ctx, perm.Role("editor"), perm.DenyGrants("p2")))
+	require.NoError(t, appAdmin.SetAllowPermissions(ctx, perm.Role("editor"), []string{"p3", "p1", "p3"}))
+	allowed, err = appAdmin.GetAllowPermissions(ctx, perm.Role("editor"), false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"p1", "p3"}, allowed)
+	allGrants, err := appAdmin.GetPermissionGrants(ctx, perm.Role("editor"), true)
+	require.NoError(t, err)
+	require.Equal(t, perm.AllowGrants("p1", "p3"), allGrants)
+
+	// 非法编码保留原始下标报错
+	require.ErrorIs(t, appAdmin.SetAllowPermissions(ctx, perm.Role("editor"), []string{"p1", " bad "}), perm.ErrInvalid)
+	require.ErrorIs(t, appAdmin.AddAllowPermissions(ctx, perm.Role("editor"), []string{"p1", " bad "}), perm.ErrInvalid)
+	require.NoError(t, appAdmin.AddAllowPermissions(ctx, perm.Role("editor"), nil))
+
+	// 停用权限过滤
+	require.NoError(t, f.a.SetPermissionStatus(ctx, "shop", "p3", perm.Disabled))
+	allowedEnabled, err := f.a.GetAllowPermissions(ctx, "shop", perm.Role("editor"), false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"p1"}, allowedEnabled)
+	allowedAll, err := f.a.GetAllowPermissions(ctx, "shop", perm.Role("editor"), true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"p1", "p3"}, allowedAll)
+
+	// SetAllowPermissions 传空切片清空授权
+	require.NoError(t, f.a.SetAllowPermissions(ctx, "shop", perm.Role("editor"), nil))
+	allowed, err = f.a.GetAllowPermissions(ctx, "shop", perm.Role("editor"), true)
+	require.NoError(t, err)
+	require.Empty(t, allowed)
 }

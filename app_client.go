@@ -151,6 +151,31 @@ func (a *AppAdmin) ListRoleBriefs(ctx context.Context, includeDisabled bool) ([]
 	return a.admin.ListRoleBriefs(ctx, a.appCode, includeDisabled)
 }
 
+// CreatePermissionGroup 创建功能权限分组。
+func (a *AppAdmin) CreatePermissionGroup(ctx context.Context, input CreatePermissionGroupInput) error {
+	return a.admin.CreatePermissionGroup(ctx, a.appCode, input)
+}
+
+// UpdatePermissionGroup 更新功能权限分组。
+func (a *AppAdmin) UpdatePermissionGroup(ctx context.Context, input UpdatePermissionGroupInput) error {
+	return a.admin.UpdatePermissionGroup(ctx, a.appCode, input)
+}
+
+// DeletePermissionGroup 删除功能权限分组并将关联权限的 group_code 置空。
+func (a *AppAdmin) DeletePermissionGroup(ctx context.Context, groupCode string) error {
+	return a.admin.DeletePermissionGroup(ctx, a.appCode, groupCode)
+}
+
+// GetPermissionGroup 读取单个权限分组定义。
+func (a *AppAdmin) GetPermissionGroup(ctx context.Context, groupCode string) (PermissionGroup, error) {
+	return a.admin.GetPermissionGroup(ctx, a.appCode, groupCode)
+}
+
+// ListPermissionGroups 返回应用下全部权限分组定义。
+func (a *AppAdmin) ListPermissionGroups(ctx context.Context) ([]PermissionGroup, error) {
+	return a.admin.ListPermissionGroups(ctx, a.appCode)
+}
+
 // CreatePermission 创建单个功能权限。
 func (a *AppAdmin) CreatePermission(ctx context.Context, input CreatePermissionInput) error {
 	return a.admin.CreatePermission(ctx, a.appCode, input)
@@ -166,19 +191,14 @@ func (a *AppAdmin) UpdatePermission(ctx context.Context, input UpdatePermissionI
 	return a.admin.UpdatePermission(ctx, a.appCode, input)
 }
 
-// MovePermission 调整权限的父级与排序。
-func (a *AppAdmin) MovePermission(ctx context.Context, permCode, parentCode string, sortOrder int) error {
-	return a.admin.MovePermission(ctx, a.appCode, permCode, parentCode, sortOrder)
-}
-
 // SetPermissionStatus 启停单个权限。
 func (a *AppAdmin) SetPermissionStatus(ctx context.Context, permCode string, status Status) error {
 	return a.admin.SetPermissionStatus(ctx, a.appCode, permCode, status)
 }
 
 // DeletePermission 删除权限。
-func (a *AppAdmin) DeletePermission(ctx context.Context, permCode string, opts DeleteOptions) error {
-	return a.admin.DeletePermission(ctx, a.appCode, permCode, opts)
+func (a *AppAdmin) DeletePermission(ctx context.Context, permCode string) error {
+	return a.admin.DeletePermission(ctx, a.appCode, permCode)
 }
 
 // GetPermission 读取单个权限定义。
@@ -191,9 +211,14 @@ func (a *AppAdmin) ListPermissions(ctx context.Context, includeDisabled bool) ([
 	return a.admin.ListPermissions(ctx, a.appCode, includeDisabled)
 }
 
-// GetPermissionTree 返回管理端启用权限树。
-func (a *AppAdmin) GetPermissionTree(ctx context.Context) ([]*PermissionNode, error) {
-	return a.admin.GetPermissionTree(ctx, a.appCode)
+// GetPermissionGroupView 返回管理端两级权限分组视图。
+func (a *AppAdmin) GetPermissionGroupView(ctx context.Context) ([]PermissionGroupView, error) {
+	return a.admin.GetPermissionGroupView(ctx, a.appCode)
+}
+
+// GetMenuPermissionTree 返回管理端多级菜单权限树视图。
+func (a *AppAdmin) GetMenuPermissionTree(ctx context.Context) ([]*MenuPermissionNode, error) {
+	return a.admin.GetMenuPermissionTree(ctx, a.appCode)
 }
 
 // CreateResource 为功能权限挂载附属资源。
@@ -396,6 +421,21 @@ func (a *AppAdmin) GetPermissionGrants(ctx context.Context, subject Subject, inc
 	return a.admin.GetPermissionGrants(ctx, a.appCode, subject, includeDisabled)
 }
 
+// SetAllowPermissions 纯 ALLOW 场景的简化全量授权接口。
+func (a *AppAdmin) SetAllowPermissions(ctx context.Context, subject Subject, permCodes []string) error {
+	return a.admin.SetAllowPermissions(ctx, a.appCode, subject, permCodes)
+}
+
+// AddAllowPermissions 纯 ALLOW 场景的简化增量授权接口。
+func (a *AppAdmin) AddAllowPermissions(ctx context.Context, subject Subject, permCodes []string) error {
+	return a.admin.AddAllowPermissions(ctx, a.appCode, subject, permCodes)
+}
+
+// GetAllowPermissions 纯 ALLOW 场景的简化授权读取接口。
+func (a *AppAdmin) GetAllowPermissions(ctx context.Context, subject Subject, includeDisabled bool) ([]string, error) {
+	return a.admin.GetAllowPermissions(ctx, a.appCode, subject, includeDisabled)
+}
+
 // SetDataScopes 全量覆盖某主体在某数据规则下的数据范围配置。
 func (a *AppAdmin) SetDataScopes(ctx context.Context, subject Subject, ruleCode string, scope DataScopeGrant) error {
 	return a.admin.SetDataScopes(ctx, a.appCode, subject, ruleCode, scope)
@@ -429,6 +469,50 @@ func (a *AppAdmin) ListFieldGrants(ctx context.Context, subject Subject) (map[st
 // PurgeSubject 原子清理指定非角色主体在当前应用内的全部绑定与授权。
 func (a *AppAdmin) PurgeSubject(ctx context.Context, subject Subject) error {
 	return a.admin.PurgeSubject(ctx, a.appCode, subject)
+}
+
+// ImportConfig 导入当前应用的静态声明式配置结构体；若 cfg.App.AppCode 与当前应用编码不一致则返回 ErrInvalid。
+func (a *AppAdmin) ImportConfig(ctx context.Context, cfg AppConfig, opts ImportOptions) error {
+	if a == nil || a.admin == nil {
+		return fmt.Errorf("%w: app admin is nil", ErrInvalid)
+	}
+	if !validateAppCode(a.appCode) {
+		return fmt.Errorf("%w: app_code", ErrInvalid)
+	}
+	if cfg.App.AppCode != a.appCode {
+		return fmt.Errorf("%w: import app_code %q does not match app %q", ErrInvalid, cfg.App.AppCode, a.appCode)
+	}
+	return a.admin.ImportConfig(ctx, cfg, opts)
+}
+
+// ImportYAML 从严格校验的单个 YAML 文档导入当前应用的静态声明式配置；若配置中的 app_code 与当前应用编码不一致则返回 ErrInvalid。
+func (a *AppAdmin) ImportYAML(ctx context.Context, reader io.Reader, opts ImportOptions) error {
+	if a == nil || a.admin == nil {
+		return fmt.Errorf("%w: app admin is nil", ErrInvalid)
+	}
+	if !validateAppCode(a.appCode) {
+		return fmt.Errorf("%w: app_code", ErrInvalid)
+	}
+	cfg, err := decodeAppConfigYAML(reader)
+	if err != nil {
+		return err
+	}
+	return a.ImportConfig(ctx, cfg, opts)
+}
+
+// ImportJSON 从严格校验的单个 JSON 文档导入当前应用的静态声明式配置；若配置中的 app_code 与当前应用编码不一致则返回 ErrInvalid。
+func (a *AppAdmin) ImportJSON(ctx context.Context, reader io.Reader, opts ImportOptions) error {
+	if a == nil || a.admin == nil {
+		return fmt.Errorf("%w: app admin is nil", ErrInvalid)
+	}
+	if !validateAppCode(a.appCode) {
+		return fmt.Errorf("%w: app_code", ErrInvalid)
+	}
+	cfg, err := decodeAppConfigJSON(reader)
+	if err != nil {
+		return err
+	}
+	return a.ImportConfig(ctx, cfg, opts)
 }
 
 // ExportConfig 导出当前应用的静态声明式配置结构体。
