@@ -64,7 +64,6 @@ CREATE TABLE IF NOT EXISTS auth_permission_resource (
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_permission_resource UNIQUE (app_code, permission_code, resource_type, resource_key)
 );
-CREATE INDEX IF NOT EXISTS ix_resource_type ON auth_permission_resource (app_code, resource_type);
 
 CREATE TABLE IF NOT EXISTS auth_grant (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,7 +102,6 @@ CREATE TABLE IF NOT EXISTS auth_permission_data_rule (
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_permission_data_rule UNIQUE (app_code, permission_code, rule_code)
 );
-CREATE INDEX IF NOT EXISTS ix_perm_data_rule_rule ON auth_permission_data_rule (app_code, rule_code);
 
 CREATE TABLE IF NOT EXISTS auth_grant_data_scope (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,7 +113,6 @@ CREATE TABLE IF NOT EXISTS auth_grant_data_scope (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_grant_data_scope UNIQUE (app_code, subject, rule_code, scope_id)
 );
-CREATE INDEX IF NOT EXISTS ix_data_rule ON auth_grant_data_scope (app_code, rule_code);
 
 CREATE TABLE IF NOT EXISTS auth_grant_field_rule (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -168,7 +165,6 @@ CREATE TABLE IF NOT EXISTS auth_menu (
     updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_menu UNIQUE (app_code, menu_code)
 );
-CREATE INDEX IF NOT EXISTS ix_menu_parent ON auth_menu (app_code, parent_code);
 
 CREATE TABLE IF NOT EXISTS auth_menu_permission (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -178,4 +174,3 @@ CREATE TABLE IF NOT EXISTS auth_menu_permission (
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_menu_permission UNIQUE (app_code, menu_code, permission_code)
 );
-CREATE INDEX IF NOT EXISTS ix_menu_perm_permission ON auth_menu_permission (app_code, permission_code);

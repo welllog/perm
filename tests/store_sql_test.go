@@ -34,7 +34,7 @@ func TestSchemaSQLAndMigrateIdempotency(t *testing.T) {
 		for _, table := range tables {
 			require.Contains(t, ddl, table, "dialect=%s missing table %s", dialect, table)
 		}
-		require.Contains(t, ddl, "ix_menu_parent", "dialect=%s missing menu parent index", dialect)
+		require.Contains(t, ddl, "ix_user_role_role", "dialect=%s missing user role reverse index", dialect)
 		require.Contains(t, ddl, "ix_grant_runtime", "dialect=%s missing grant runtime covering index", dialect)
 	}
 
